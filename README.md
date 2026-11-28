@@ -2,6 +2,8 @@
 
 模型路由控制台：一个本地 GUI，用来查看渠道状态、测试模型可用性、切换模型 API 源，并推送到 WorkBuddy 配置。附带比价与能力榜单分析。
 
+> **针对的开源框架**：[Sub2API](https://github.com/Wei-Shaw/sub2api) —— 一站式开源中转服务，把 Claude / OpenAI / Gemini / Grok 订阅统一接入为 OpenAI 兼容 API。本工具通过它的 `/api/v1/model-plaza`、`/api/v1/keys`、`/api/v1/usage` 等接口读分组与费率，做路由切换、实测与比价。
+
 > 本项目是通用工具框架，不含任何真实账号、API key 或站点地址。仓库里只有 `*.example.json` 示例配置。
 
 ## 功能
