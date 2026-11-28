@@ -1,0 +1,39 @@
+{
+  "_说明": "站点登录配置示例。复制为 accounts.json 并填入真实信息；真实文件放 private/ 且不上传。",
+  "checkin": {
+    "name": "签到站",
+    "base_url": "https://example-checkin.com",
+    "email": "your_email@example.com",
+    "password": "YOUR_PASSWORD"
+  },
+  "lottery": {
+    "name": "抽奖站",
+    "base_url": "https://example-lottery.com",
+    "email": "your_email@example.com",
+    "password": "YOUR_PASSWORD"
+  },
+  "options": {
+    "poll_seconds": 300,
+    "poll_seconds_dense": 30,
+    "dense_hours": [
+      9,
+      10,
+      11,
+      14,
+      15,
+      16,
+      18,
+      19,
+      20,
+      21,
+      22
+    ],
+    "captcha_min_interval_seconds": 65,
+    "captcha_retry": 3,
+    "quiet_start_hour": 2,
+    "quiet_end_hour": 8,
+    "run_start_hour": 8,
+    "run_end_hour": 2,
+    "checkin_retry_minutes": 30
+  }
+}

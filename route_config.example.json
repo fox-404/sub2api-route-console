@@ -1,0 +1,89 @@
+{
+  "version": 3,
+  "pinned_model_ids": [
+    "gpt-5.6-sol",
+    "gpt-6-sol",
+    "gpt-5.6-terra",
+    "codex-auto-review",
+    "gpt-6.1-terra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6-astra",
+    "gpt-6.1-sol"
+  ],
+  "note": "三路信号改 models.json 的 key/url，优先级：实测失败(live_test_results.json ok=false) > 监控成功率 > 费率表成本(单价×倍率)。实测失败否决当前档/候选档/地板档，日志空缺则按监控走；成功率<switch_below 升档，>=recover_at 切回地板档。费率表动态读监控 data 里 groups[].fee（来自两站 /api/v1/keys 接口，channel_check 每轮拉取；图片/视频单价剔除），不再读 channel-groups-fees.md 静态快照。locked_keys 完全不动。usage 实际调用日志只进报告展示。主目标 o/(GPT) 与 a/(Claude)，不自建代理网关。",
+  "switch_below": 0.5,
+  "stable_at": 0.9,
+  "recover_at": 0.9,
+  "locked_keys": [
+    "sk-EXAMPLE_KEY_NOT_REAL",
+    "sk-EXAMPLE_KEY_NOT_REAL"
+  ],
+  "platforms": {
+    "openai": [
+      {
+        "rate": 0.045,
+        "group": "超低价福利分组《稳定不拉闸智商不保》",
+        "key": "sk-EXAMPLE_KEY_NOT_REAL",
+        "url": "https://790053500.com/v1",
+        "label": "o/低价 0.045x"
+      },
+      {
+        "rate": 0.045,
+        "group": "福利全模型不降智商",
+        "key": "sk-EXAMPLE_KEY_NOT_REAL",
+        "url": "https://790053500.com/v1",
+        "label": "o/较低价 0.045x"
+      },
+      {
+        "rate": 0.12,
+        "group": "gpt-pro-稳定分组《全模不降质》",
+        "key": "sk-EXAMPLE_KEY_NOT_REAL",
+        "url": "https://790053500.com/v1",
+        "label": "o/稳定 0.12x"
+      },
+      {
+        "rate": 0.15,
+        "group": "pro",
+        "key": "sk-EXAMPLE_KEY_NOT_REAL",
+        "url": "https://sub.pikaqiu.shop/v1",
+        "label": "o/接口 0.15x"
+      }
+    ],
+    "anthropic": [
+      {
+        "rate": 0.08,
+        "group": "Claude-Kiro(高缓存外接用前自测)",
+        "key": "sk-EXAMPLE_KEY_NOT_REAL",
+        "url": "https://790053500.com/v1",
+        "label": "a/低价 0.08x"
+      },
+      {
+        "rate": 0.2,
+        "group": "无限制-CC Test满分",
+        "key": "sk-EXAMPLE_KEY_NOT_REAL",
+        "url": "https://790053500.com/v1",
+        "label": "a/较低价 0.2x"
+      },
+      {
+        "rate": 0.25,
+        "group": "kiro plan",
+        "key": "sk-EXAMPLE_KEY_NOT_REAL",
+        "url": "https://sub.pikaqiu.shop/v1",
+        "label": "a/接口 0.25x"
+      }
+    ],
+    "deepseek": [
+      {
+        "rate": 0.1,
+        "group": "国模大杂烩",
+        "key": "sk-EXAMPLE_KEY_NOT_REAL",
+        "url": "https://sub.pikaqiu.shop/v1",
+        "label": "国模大杂烩 0.1x"
+      }
+    ]
+  },
+  "key_platform": {
+    "sk-EXAMPLE_KEY_NOT_REAL": "deepseek"
+  }
+}

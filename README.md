@@ -1,0 +1,54 @@
+# Model Route Console
+
+模型路由控制台：一个本地 GUI，用来查看渠道状态、测试模型可用性、切换模型 API 源，并推送到 WorkBuddy 配置。附带比价与能力榜单分析。
+
+> 本项目是通用工具框架，不含任何真实账号、API key 或站点地址。仓库里只有 `*.example.json` 示例配置。
+
+## 功能
+
+- **渠道状态**：检测各渠道分组健康度
+- **模型与切换**：列出已接入模型，选目标档位 → 暂存 → 确认推送；支持整组切换、撤销
+- **实测**：批量真实请求测试；也支持粘贴任意 API 地址 + key + 模型单独测试
+- **比价**：每千 token 单价、目标档差价、实际计费单价（基于使用记录）
+- **模型推荐**：按能力榜（AA 智能指数、ECI、Ramp SWE-bench、WebDev/Design 美学榜等）推荐性能/性价比/综合三档，数据源可在「数据源设置」页勾选启用、调优先级
+- **能力价格图**：横轴价格、纵轴所选榜内位次，各平台帕累托前沿
+- **日志**：分级日志（INFO/OK/WARN/ERROR/TEST/PUSH），按日轮转，支持筛选/搜索/导出
+
+## 快速开始
+
+```bash
+pip install requests
+python channel_controller.py
+```
+
+或用 `run_controller.bat` / `启动控制器.vbs` 无控制台启动。
+
+首次运行需要配置：
+
+- `accounts.example.json` → `accounts.json`：站点地址与账号
+- `route_config.example.json` → `route_config.json`：模型档位、倍率、密钥
+- 以上文件建议放在 `private/`（脚本优先读取，已 gitignore）
+
+## 文件说明
+
+| 文件 | 用途 |
+|---|---|
+| `channel_controller.py` | GUI 控制器主程序（7 个标签页） |
+| `channel_check.py` | 渠道检测模块 |
+| `route_router.py` | 路由写入模块（备份 + 原子写） |
+| `model_price.py` | 模型广场价格抓取 |
+| `model_recommend.py` | 能力榜推荐与评分 |
+| `usage_cost.py` | 实际计费单价统计 |
+| `model_cost_check.py` | 单价核对 |
+| `verify_route_usage.py` | 路由校验 |
+| `paths.py` | 配置路径解析（private/ 优先） |
+
+## 隐私
+
+- 真实 API key、账号密码、使用记录、日志全部在 `private/`（本地，不上传）
+- `models.json`（WorkBuddy 模型配置）从用户目录 `~/.workbuddy/` 读取，不进仓库
+- 公开仓库只有示例代码和占位配置
+
+## License
+
+仅供个人学习与工具实践使用。

@@ -1,0 +1,1580 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Model Route Console（GUI，无弹窗）。
+
+运行后弹出一个控制界面，把"检测 → 分组 → 测真实请求 → 切换 API 源 → 推送 WorkBuddy"
+串成一条线：
+
+  1. 启动即后台检测两站渠道（复用 channel_check.check_all），按我的密钥分组匹配，
+     异常只在本窗口内标色 + 写日志，不再弹 MessageBox。
+  2. 模型列表读 ~/.workbuddy/models.json，按当前 apiKey 归属 o/ a/ ds 平台。
+  3. 选目标档位（来自 route_config.json 的 ladder），可只切选中模型，
+     也可把 o/ a/ ds 整组切到该档；变更先进"待推送"缓冲，不立即写盘。
+  4. 一键对选中模型发真实 chat 请求（SDK UA + X-Request-ID，502 自动复测），
+     结果写入 live_test_results.json 供路由消费；只有点按钮才发请求，启动/检测不实测。
+  5. "推送到 WorkBuddy"按钮在界面内二次确认（不用 messagebox），走 route_router
+     的备份 + 原子写回 models.json。
+
+用法：
+  python channel_controller.py            # 弹界面（默认启动后自动检测一次）
+  python channel_controller.py --no-auto  # 启动后不自动检测，手动点刷新
+"""
+import paths
+import argparse
+import json
+import os
+import queue
+import re
+import shutil
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime
+
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+import channel_check as cc
+import route_router as rr
+import model_price as mp
+import model_recommend as mrec
+import usage_cost as ucost
+
+MODELS = paths.models_path()
+CFG = paths.cfg_path("route_config.json")
+LIVE_TEST = paths.cfg_path("live_test_results.json")
+LOG = paths.cfg_path("controller.log")
+
+SDK_UA = "OpenAI/Python 1.55.3"
+PING = "ping，只回复 ok 两个字。"
+# 平台 / 分组 / 档位 / 模型名一律取自 route_config.json、models.json 原文，不在代码里另造别名。
+
+
+# ------------------------------------------------------------------ 工具
+def mask(key):
+    if not key:
+        return "(空)"
+    return key[:8] + "…" + key[-4:] if len(key) > 12 else "***"
+
+
+def write_log(line, level="INFO"):
+    """写日志：统一 controller.log + 按日 controller-YYYYMMDD.log。
+    level: INFO / OK / WARN / ERROR / TEST / PUSH，落盘带标签便于筛选。"""
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    text = "[{}][{}] {}".format(stamp, level, line)
+    daily = os.path.join(BASE_DIR, "controller-{}.log".format(datetime.now().strftime("%Y%m%d")))
+    for path in (LOG, daily):
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(text + "\n")
+        except OSError:
+            pass
+    return text
+
+
+def atomic_json(path, doc):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def platform_of(model, cfg):
+    """按 apiKey 归属平台；key 未登记时按模型 id 前缀兜底。"""
+    key = model.get("apiKey")
+    plat = (cfg.get("key_platform") or {}).get(key)
+    if plat:
+        return plat
+    mid = str(model.get("id") or "").lower()
+    if mid.startswith(("gpt", "codex", "o1", "o3", "o4")):
+        return "openai"
+    if mid.startswith("claude"):
+        return "anthropic"
+    return "deepseek"
+
+
+def tier_of_key(cfg, key):
+    """找到 key 对应的档位（group/label/rate），用于测试结果的 group 字段。"""
+    plat = (cfg.get("key_platform") or {}).get(key)
+    if not plat:
+        return None
+    for t in cfg.get("platforms", {}).get(plat, []):
+        if t.get("key") == key:
+            return t
+    return None
+
+
+def post_chat(base, key, model, timeout=30, content=PING, max_tokens=32):
+    """真实 chat 请求。头必须与 live_call_test 一致，否则网关 502 误判。502 自动复测一次。"""
+    import urllib.request as ur
+
+    def one():
+        body = {"model": model, "max_tokens": max_tokens,
+                "messages": [{"role": "user", "content": content}]}
+        headers = {"Authorization": "Bearer " + key, "User-Agent": SDK_UA,
+                   "X-Request-ID": str(uuid.uuid4()), "Content-Type": "application/json"}
+        req = ur.Request(base.rstrip("/") + "/chat/completions",
+                         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                         headers=headers)
+        t0 = time.time()
+        try:
+            with ur.urlopen(req, timeout=timeout) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+                txt = ""
+                try:
+                    txt = data.get("choices", [{}])[0].get("message", {}).get("content") or ""
+                except Exception:
+                    pass
+                return {"status": r.status, "ok": bool(str(txt).strip()),
+                        "sec": round(time.time() - t0, 2), "error": "",
+                        "content": str(txt).replace("\n", " ")[:40]}
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", "replace")
+            try:
+                msg = str(json.loads(raw).get("error", {}).get("message", raw))
+            except Exception:
+                msg = raw
+            return {"status": e.code, "ok": False, "sec": round(time.time() - t0, 2),
+                    "error": msg[:120], "content": ""}
+        except Exception as e:
+            return {"status": 0, "ok": False, "sec": round(time.time() - t0, 2),
+                    "error": str(e)[:120], "content": ""}
+
+    r = one()
+    tries = 1
+    if r["status"] == 502:
+        r2 = one()
+        tries = 2
+        if r2["ok"] or r2["status"] != 502:
+            r = r2
+    r["tries"] = tries
+    return r
+
+
+# ------------------------------------------------------------------ GUI
+class App:
+    def __init__(self, root, auto=True):
+        self.root = root
+        self.auto = auto
+        self.cfg = load_json(CFG, {})
+        self.models = load_json(MODELS, [])
+        # 平台名直接用 route_config.json 里的 key 原文（openai / anthropic / deepseek）
+        self.platforms = list((self.cfg.get("platforms") or {}).keys())
+        self.data = None
+        self.pending = {}          # model_id -> {"key":..., "url":..., "label":..., "tier":...}
+        self.msgq = queue.Queue()
+        self.auto_job = None
+        # 价格表：模型广场官方价 × 用户分组倍率（每千 token）。启动只读缓存，不联网。
+        self.price_rows = {}
+        self.price_doc = mp.load_json(mp.CACHE, {})
+        self._rebuild_price_rows()
+
+        accounts = load_json(cc.ACCOUNTS, {})
+        cc.SITE_URL = {k: accounts[k]["base_url"] for k in ("checkin", "lottery") if k in accounts}
+        self.site_by_key = {s["key"]: s for s in cc.SITES}
+
+        root.title("Model Route Console  —  检测 / 实测 / 切换源 / 推送 WorkBuddy")
+        root.geometry("1400x920")
+        self._build_ui()
+        self._render_models()
+        self._render_prices()
+        self._render_pending()
+        self._render_recommend()
+        self._render_usage_cost()
+        self._render_sources()
+        self._load_log_file()  # 载入历史日志到显示区
+        self.root.after(200, self._draw_chart)  # 等 Canvas 有尺寸再画
+        self._pump()
+        if self.auto:
+            self.root.after(400, self.refresh_channels)
+
+    def _rebuild_price_rows(self):
+        """用当前 price_doc + 当前 models/cfg 重算单价（切档后单价会跟着变）。"""
+        prices = self.price_doc.get("prices") or {}
+        rows = []
+        for m in self.models:
+            mid = m.get("id")
+            rate, group = mp.rate_for(m, self.cfg)
+            p = prices.get(mid) or {}
+            inp = mp.per_k_token(p.get("input_price"), rate)
+            out = mp.per_k_token(p.get("output_price"), rate)
+            rows.append({"id": mid, "group": group, "rate": rate,
+                         "input_text": mp.fmt_price(inp), "output_text": mp.fmt_price(out),
+                         "found": bool(p)})
+        self.price_rows = {r["id"]: r for r in rows}
+        return rows
+
+    # ------------------------------------------------------------ 布局
+    def _build_ui(self):
+        root = self.root
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+
+        # ---- 顶部第一行：标题 + 状态 + 即时反馈
+        top = ttk.Frame(root, padding=(8, 6, 8, 4))
+        top.pack(fill="x")
+        ttk.Label(top, text="Model Route Console", font=("Microsoft YaHei UI", 14, "bold")).pack(side="left")
+        self.status_var = tk.StringVar(value="未检测")
+        self.status_lbl = ttk.Label(top, textvariable=self.status_var, foreground="#555")
+        self.status_lbl.pack(side="left", padx=14)
+        self.action_var = tk.StringVar(value="就绪：勾选模型 → 选档位 → 暂存 → 测试 → 推送")
+        self.action_lbl = ttk.Label(top, textvariable=self.action_var, foreground="#1a5490")
+        self.action_lbl.pack(side="left", padx=6)
+
+        # ---- 顶部第二行：所有按钮集中在这里（底部不放任何按钮，缩放不会丢）
+        bar = ttk.Frame(root, padding=(8, 0, 8, 6))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="刷新检测", command=self.refresh_channels).pack(side="left", padx=(0, 4))
+        ttk.Button(bar, text="刷新价格", command=self.refresh_prices).pack(side="left", padx=4)
+        self.auto_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="自动刷新 20 分钟", variable=self.auto_var,
+                        command=self._toggle_auto).pack(side="left", padx=6)
+        ttk.Button(bar, text="打开日志", command=self._open_log).pack(side="left", padx=4)
+        ttk.Button(bar, text="▶ 测试真实请求（选中）", command=self.test_selected).pack(side="right", padx=(4, 0))
+        self.push_btn = ttk.Button(bar, text="推送到 WorkBuddy", command=self.push)
+        self.push_btn.pack(side="right", padx=4)
+        ttk.Button(bar, text="还原 models.json", command=self.reload_models).pack(side="right", padx=4)
+        self.hint_var = tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self.hint_var, foreground="#8e44ad").pack(side="right", padx=8)
+
+        # ---- 多标签页
+        nb = ttk.Notebook(root)
+        self._notebook = nb
+        nb.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        # ===== Tab 1：渠道状态（渠道表 + 价格表并排）
+        tab1 = ttk.Frame(nb)
+        nb.add(tab1, text="渠道状态")
+        tab1.columnconfigure(0, weight=1)
+        tab1.columnconfigure(1, weight=1)
+        tab1.rowconfigure(0, weight=1)
+
+        lf = ttk.LabelFrame(tab1, text="渠道状态 · 已匹配我的密钥分组", padding=6)
+        lf.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        cols = ("site", "mygroup", "platform", "model", "success", "health")
+        self.ch = ttk.Treeview(lf, columns=cols, show="headings")
+        for c, t, w in zip(cols, ("站点", "我的分组", "平台", "模型", "成功率", "健康"),
+                           (70, 175, 80, 190, 75, 65)):
+            self.ch.heading(c, text=t)
+            self.ch.column(c, width=w, anchor="w")
+        self.ch.pack(fill="both", expand=True, side="left")
+        sb1 = ttk.Scrollbar(lf, orient="vertical", command=self.ch.yview)
+        sb1.pack(side="right", fill="y")
+        self.ch.configure(yscrollcommand=sb1.set)
+        self.ch.tag_configure("bad", foreground="#c0392b")
+        self.ch.tag_configure("warn", foreground="#b9770e")
+        self.ch.tag_configure("mine", foreground="#1a7a37")
+
+        pf = ttk.LabelFrame(tab1, text="每千 token 单价（模型广场官方价 × 你的分组倍率）", padding=6)
+        pf.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        price_cols = ("id", "group", "rate", "in", "out")
+        self.price_tv = ttk.Treeview(pf, columns=price_cols, show="headings")
+        for c, t, w in zip(price_cols, ("模型 id", "你的分组", "倍率", "输入/1K", "输出/1K"),
+                           (185, 175, 55, 150, 150)):
+            self.price_tv.heading(c, text=t)
+            self.price_tv.column(c, width=w, anchor="w")
+        self.price_tv.pack(fill="both", expand=True, side="left")
+        psb = ttk.Scrollbar(pf, orient="vertical", command=self.price_tv.yview)
+        psb.pack(side="right", fill="y")
+        self.price_tv.configure(yscrollcommand=psb.set)
+
+        # ===== Tab 2：模型与切换
+        tab2 = ttk.Frame(nb)
+        nb.add(tab2, text="模型与切换")
+        tab2.columnconfigure(0, weight=1)
+        tab2.rowconfigure(1, weight=1)
+
+        ops = ttk.LabelFrame(tab2, text="切换操作（全部在上方）", padding=6)
+        ops.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        selrow = ttk.Frame(ops)
+        selrow.pack(fill="x")
+        for p in self.platforms:
+            ttk.Button(selrow, text="全选 " + p,
+                       command=lambda pp=p: self._select_platform(pp)).pack(side="left", padx=2)
+        ttk.Button(selrow, text="清空选择", command=self._clear_selection).pack(side="left", padx=2)
+        ttk.Label(selrow, text="平台：").pack(side="left", padx=(14, 0))
+        self.plat_var = tk.StringVar(value=self.platforms[0] if self.platforms else "")
+        self.plat_cb = ttk.Combobox(selrow, textvariable=self.plat_var, state="readonly", width=14,
+                                    values=self.platforms)
+        if self.platforms:
+            self.plat_cb.current(0)
+        self.plat_cb.pack(side="left", padx=4)
+        ttk.Label(selrow, text="目标档位：").pack(side="left", padx=(10, 0))
+        self.tier_var = tk.StringVar()
+        self.tier_cb = ttk.Combobox(selrow, textvariable=self.tier_var, state="readonly", width=34)
+        self.tier_cb.pack(side="left", padx=4)
+
+        op2 = ttk.Frame(ops)
+        op2.pack(fill="x", pady=(5, 0))
+        ttk.Button(op2, text="应用档位到选中模型", command=self.apply_selected).pack(side="left", padx=2)
+        ttk.Button(op2, text="本平台整组切换", command=self.apply_group).pack(side="left", padx=2)
+        ttk.Button(op2, text="撤销全部待推送", command=self.undo_all).pack(side="left", padx=2)
+        ttk.Label(op2, text="测试对象：").pack(side="left", padx=(16, 0))
+        self.test_target_var = tk.StringVar(value="当前配置")
+        ttk.Combobox(op2, textvariable=self.test_target_var, state="readonly", width=12,
+                     values=("当前配置", "待推送目标")).pack(side="left", padx=4)
+        self.write_evidence_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(op2, text="结果写入路由证据", variable=self.write_evidence_var).pack(side="left", padx=8)
+
+        rf = ttk.LabelFrame(tab2, text="模型列表（可多选；key 已打码）", padding=6)
+        rf.grid(row=1, column=0, sticky="nsew")
+        mcols = ("sel", "id", "plat", "status", "tier", "price", "diff", "key", "url")
+        self.tv = ttk.Treeview(rf, columns=mcols, show="headings", selectmode="extended")
+        for c, t, w in zip(mcols, ("✓", "模型 id", "平台", "状态", "当前分组", "输入/输出每1K", "目标差价/1K", "key", "url"),
+                           (28, 185, 70, 72, 175, 165, 150, 110, 140)):
+            self.tv.heading(c, text=t)
+            self.tv.column(c, width=w, anchor="w")
+        self.tv.column("sel", width=28, anchor="center")
+        self.tv.pack(fill="both", expand=True, side="left")
+        sb2 = ttk.Scrollbar(rf, orient="vertical", command=self.tv.yview)
+        sb2.pack(side="right", fill="y")
+        self.tv.configure(yscrollcommand=sb2.set)
+        self.tv.tag_configure("pending", foreground="#8e44ad")
+        self.tv.tag_configure("locked", foreground="#888")
+        self.tv.tag_configure("offline", foreground="#999")   # 未接入
+        self.tv.tag_configure("dear", foreground="#c0392b")   # 切过去更贵 → 红
+        self.tv.tag_configure("cheap", foreground="#1a7a37")  # 切过去更便宜 → 绿
+        self.tv.bind("<Button-1>", self._on_tv_click)
+
+        pw = ttk.LabelFrame(tab2, text="待推送变更（切换后单价已按新倍率算好）", padding=6)
+        pw.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+        pcols = ("id", "from", "to", "price", "note")
+        self.pv = ttk.Treeview(pw, columns=pcols, show="headings", height=5)
+        for c, t, w in zip(pcols, ("模型 id", "原档位", "目标档位", "切换后单价/1K", "说明"),
+                           (200, 175, 175, 205, 320)):
+            self.pv.heading(c, text=t)
+            self.pv.column(c, width=w, anchor="w")
+        self.pv.pack(fill="both", expand=True)
+
+        self._refresh_tiers()
+        self.plat_cb.bind("<<ComboboxSelected>>", self._on_platform_change)
+        self.tier_cb.bind("<<ComboboxSelected>>", self._on_tier_change)
+
+        # ===== Tab 3：日志 / 测试结果 + 自定义实测
+        tab3 = ttk.Frame(nb)
+        nb.add(tab3, text="日志 / 测试结果")
+        tab3.columnconfigure(0, weight=1)
+        tab3.rowconfigure(1, weight=1)
+        # 自定义实测区：输入 URL/key/model，发真实请求（不写 models.json）
+        fw = ttk.LabelFrame(tab3, text="自定义实测（粘贴任意 API 地址 + key + 模型，只读测试不写配置）", padding=6)
+        fw.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        self.custom_url_var = tk.StringVar(value="https://790053500.com/v1")
+        self.custom_key_var = tk.StringVar(value="")
+        self.custom_model_var = tk.StringVar(value="gpt-6.1-terra")
+        ttk.Label(fw, text="地址:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(fw, textvariable=self.custom_url_var, width=34).grid(row=0, column=1, sticky="ew", padx=(2, 8))
+        ttk.Label(fw, text="模型:").grid(row=0, column=2, sticky="w")
+        ttk.Entry(fw, textvariable=self.custom_model_var, width=26).grid(row=0, column=3, sticky="ew", padx=(2, 8))
+        ttk.Label(fw, text="Key:").grid(row=1, column=0, sticky="w")
+        self.custom_key_entry = ttk.Entry(fw, textvariable=self.custom_key_var, width=34, show="•")
+        self.custom_key_entry.grid(row=1, column=1, sticky="ew", padx=(2, 8))
+        ttk.Button(fw, text="▶ 测试这个", command=self.test_custom).grid(row=1, column=2, sticky="w", padx=(2, 8))
+        ttk.Button(fw, text="显示/隐藏 Key", command=self._toggle_key_visible).grid(row=1, column=3, sticky="w")
+        self.custom_result_var = tk.StringVar(value="输入 key 后点『测试这个』；结果只显示在这里和日志，不写入任何配置。")
+        ttk.Label(fw, textvariable=self.custom_result_var, foreground="#8e44ad", wraplength=760,
+                  justify="left").grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        fw.columnconfigure(1, weight=1)
+        fw.columnconfigure(3, weight=1)
+        lw = ttk.LabelFrame(tab3, text="日志（实时 + 本地文件）", padding=6)
+        lw.grid(row=1, column=0, sticky="nsew")
+        lw.columnconfigure(0, weight=1)
+        lw.rowconfigure(1, weight=1)
+        lbar = ttk.Frame(lw, padding=(0, 0, 0, 4))
+        lbar.grid(row=0, column=0, columnspan=2, sticky="ew")
+        ttk.Label(lbar, text="级别：").pack(side="left")
+        self.log_level_var = tk.StringVar(value="全部")
+        ttk.Combobox(lbar, textvariable=self.log_level_var, state="readonly", width=9,
+                     values=("全部", "INFO", "OK", "WARN", "ERROR", "TEST", "PUSH")).pack(side="left", padx=2)
+        ttk.Label(lbar, text="搜索：").pack(side="left", padx=(8, 0))
+        self.log_search_var = tk.StringVar(value="")
+        ttk.Entry(lbar, textvariable=self.log_search_var, width=20).pack(side="left", padx=2)
+        ttk.Button(lbar, text="筛选", command=self._load_log_file).pack(side="left", padx=2)
+        ttk.Button(lbar, text="打开文件", command=self._open_log).pack(side="left", padx=(8, 2))
+        ttk.Button(lbar, text="导出 TXT", command=self._export_log).pack(side="left", padx=2)
+        ttk.Button(lbar, text="清空显示", command=self._clear_log_view).pack(side="left", padx=2)
+        self.log_count_var = tk.StringVar(value="")
+        ttk.Label(lbar, textvariable=self.log_count_var, foreground="#8e44ad").pack(side="left", padx=10)
+        self.logtxt = tk.Text(lw, wrap="none", font=("Consolas", 10))
+        self.logtxt.grid(row=1, column=0, sticky="nsew")
+        lsb = ttk.Scrollbar(lw, orient="vertical", command=self.logtxt.yview)
+        lsb.grid(row=1, column=1, sticky="ns")
+        self.logtxt.configure(yscrollcommand=lsb.set)
+
+        # ===== Tab 4：模型推荐（每平台 性能/性价比/综合）
+        tab4 = ttk.Frame(nb)
+        nb.add(tab4, text="模型推荐")
+        tab4.columnconfigure(0, weight=1)
+        tab4.rowconfigure(0, weight=1)
+        rw = ttk.LabelFrame(tab4, text="每组推荐三个（能力=AA智能指数/ECI/Ramp/任务偏好榜/agent 任务分；通用Arena盲测偏好已剔除；口径见 recommend-rules.md）", padding=6)
+        rw.grid(row=0, column=0, sticky="nsew")
+        rcols = ("plat", "label", "model", "ability", "cost", "groups")
+        self.rec_tv = ttk.Treeview(rw, columns=rcols, show="headings")
+        for c, t, w in zip(rcols, ("平台", "推荐", "模型", "能力(位次)", "你的价/1K", "来源 / 可见分组"),
+                           (90, 80, 230, 110, 110, 420)):
+            self.rec_tv.heading(c, text=t)
+            self.rec_tv.column(c, width=w, anchor="w")
+        self.rec_tv.pack(fill="both", expand=True, side="left")
+        rsb = ttk.Scrollbar(rw, orient="vertical", command=self.rec_tv.yview)
+        rsb.pack(side="right", fill="y")
+        self.rec_tv.configure(yscrollcommand=rsb.set)
+        self.rec_tv.tag_configure("perf", foreground="#1a5490")
+        self.rec_tv.tag_configure("value", foreground="#1a7a37")
+        self.rec_tv.tag_configure("overall", foreground="#8e44ad")
+
+        # ===== Tab 5：能力价格图（散点 + 每平台帕累托前沿线）
+        tab5 = ttk.Frame(nb)
+        nb.add(tab5, text="能力价格图")
+        tab5.columnconfigure(0, weight=1)
+        tab5.rowconfigure(1, weight=1)
+        # 选榜栏：切换榜单重画（每个榜量纲不同，分开画不混排）
+        bar5 = ttk.Frame(tab5, padding=(6, 4))
+        bar5.grid(row=0, column=0, sticky="ew")
+        ttk.Label(bar5, text="榜单：").pack(side="left")
+        self.chart_board_var = tk.StringVar(value="eci")
+        board_names = ["{}={}".format(k, v[0]) for k, v in mrec.BOARDS.items()]
+        board_keys = list(mrec.BOARDS.keys())
+        self._board_keys = board_keys
+        cb = ttk.Combobox(bar5, textvariable=self.chart_board_var, state="readonly", width=24,
+                          values=board_names)
+        self.chart_board_combo = cb  # 保存时重建 options 用
+        cb.current(0)
+        cb.pack(side="left", padx=4)
+        cb.bind("<<ComboboxSelected>>", self._on_board_change)
+        self.chart_board_info = tk.StringVar(value="")
+        ttk.Label(bar5, textvariable=self.chart_board_info, foreground="#8e44ad").pack(side="left", padx=10)
+        cw = ttk.LabelFrame(tab5, text="横轴=你实际付的价（对数），纵轴=所选榜内位次%；彩色线=各平台帕累托前沿。切换榜单只画该榜有分的模型。", padding=6)
+        cw.grid(row=1, column=0, sticky="nsew")
+        self.chart_canvas = tk.Canvas(cw, bg="white", highlightthickness=0)
+        self.chart_canvas.pack(fill="both", expand=True)
+        self.chart_canvas.bind("<Configure>", lambda e: self._draw_chart())
+        self.chart_canvas.bind("<Motion>", self._chart_motion)
+        self.chart_canvas.bind("<Leave>", lambda e: self._chart_clear_tip())
+        self.chart_canvas.bind("<Button-1>", self._chart_click)
+
+        # ===== Tab 6：实际计费比价（/usage 聚合真实单价）
+        tab6 = ttk.Frame(nb)
+        nb.add(tab6, text="实际计费比价")
+        tab6.columnconfigure(0, weight=1)
+        tab6.rowconfigure(2, weight=1)
+        bar6 = ttk.Frame(tab6, padding=(6, 4))
+        bar6.grid(row=0, column=0, sticky="ew")
+        self.usage_days_var = tk.StringVar(value="全部")
+        ttk.Label(bar6, text="范围：").pack(side="left")
+        ttk.Combobox(bar6, textvariable=self.usage_days_var, state="readonly", width=8,
+                     values=("全部", "近1天", "近7天", "近30天")).pack(side="left", padx=4)
+        ttk.Button(bar6, text="重算", command=self._render_usage_cost).pack(side="left", padx=6)
+        self.usage_cmp_var = tk.StringVar(value="")
+        ttk.Label(bar6, textvariable=self.usage_cmp_var, foreground="#8e44ad").pack(side="left", padx=14)
+
+        # 当前口径对比（排除促销，用默认组倍率）
+        cur = ttk.LabelFrame(tab6, text="当前口径对比（默认组×倍率，排除 0.01 促销）", padding=6)
+        cur.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 4))
+        self.cur_cmp_var = tk.StringVar(value="")
+        ttk.Label(cur, textvariable=self.cur_cmp_var, foreground="#1a5490",
+                  font=("Microsoft YaHei UI", 10)).pack(side="left", padx=6)
+        uc = ("model", "calls", "tokens", "actual", "listed", "cache", "rates")
+        self.uc_tv = ttk.Treeview(tab6, columns=uc, show="headings")
+        for c, t, w in zip(uc, ("模型", "次数", "token(M)", "实际$/1K", "计价$/1K", "cache%", "倍率"),
+                           (240, 70, 100, 120, 120, 80, 150)):
+            self.uc_tv.heading(c, text=t)
+            self.uc_tv.column(c, width=w, anchor="w")
+        self.uc_tv.grid(row=2, column=0, sticky="nsew", padx=6, pady=(0, 6))
+        sb6 = ttk.Scrollbar(tab6, orient="vertical", command=self.uc_tv.yview)
+        sb6.grid(row=2, column=1, sticky="ns", pady=(0, 6))
+        self.uc_tv.configure(yscrollcommand=sb6.set)
+        self.uc_tv.tag_configure("cheap", foreground="#1a7a37")
+        self.uc_tv.tag_configure("dear", foreground="#c0392b")
+
+        # ===== Tab 7：数据源设置（勾选启用 + 调优先级）
+        tab7 = ttk.Frame(nb)
+        nb.add(tab7, text="数据源设置")
+        tab7.columnconfigure(0, weight=1)
+        tab7.rowconfigure(2, weight=1)
+        bar7 = ttk.Frame(tab7, padding=(6, 4))
+        bar7.grid(row=0, column=0, sticky="ew")
+        ttk.Label(bar7, text="勾选参与推荐/出图的榜单，顺序=优先级（越上越优先）。改动后点『保存并刷新』。",
+                  foreground="#1a5490").pack(side="left")
+        sf = ttk.LabelFrame(tab7, text="能力数据源", padding=6)
+        sf.grid(row=2, column=0, sticky="nsew", padx=6, pady=(0, 6))
+        dcols = ("on", "name", "unit", "src")
+        self.src_tv = ttk.Treeview(sf, columns=dcols, show="headings", selectmode="browse")
+        for c, t, w in zip(dcols, ("启用", "榜单", "量纲 / 说明", "取分文件"),
+                           (55, 210, 380, 230)):
+            self.src_tv.heading(c, text=t)
+            self.src_tv.column(c, width=w, anchor="w")
+        self.src_tv.pack(fill="both", expand=True, side="left")
+        ssb = ttk.Scrollbar(sf, orient="vertical", command=self.src_tv.yview)
+        ssb.pack(side="right", fill="y")
+        self.src_tv.configure(yscrollcommand=ssb.set)
+        self.src_tv.tag_configure("off", foreground="#999")
+        self.src_tv.tag_configure("on", foreground="#1a7a37")
+        self.src_tv.bind("<Double-1>", self._toggle_source_row)
+        # 操作按钮栏：保存 + 上移 + 下移 + 全开/全关
+        op7 = ttk.Frame(tab7, padding=(6, 4))
+        op7.grid(row=1, column=0, sticky="ew")
+        ttk.Button(op7, text="✔ 切换启用", command=self._toggle_source_row).pack(side="left", padx=2)
+        ttk.Button(op7, text="↑ 上移", command=lambda: self._move_source(-1)).pack(side="left", padx=2)
+        ttk.Button(op7, text="↓ 下移", command=lambda: self._move_source(1)).pack(side="left", padx=2)
+        ttk.Button(op7, text="全部启用", command=lambda: self._all_sources(True)).pack(side="left", padx=2)
+        ttk.Button(op7, text="全部禁用", command=lambda: self._all_sources(False)).pack(side="left", padx=2)
+        ttk.Button(op7, text="💾 保存并刷新", command=self._save_sources).pack(side="left", padx=(12, 2))
+        self.src_status_var = tk.StringVar(value="")
+        ttk.Label(op7, textvariable=self.src_status_var, foreground="#8e44ad").pack(side="left", padx=10)
+
+    # ------------------------------------------------------------ 日志/队列
+    def log(self, msg, level="INFO"):
+        text = write_log(msg, level)
+        self.msgq.put(("log", text))
+
+    def feedback(self, msg, level="info"):
+        """每次用户操作都同时给顶栏即时回应 + 日志，保证点了有反应。"""
+        self.action_var.set(msg)
+        color = {"info": "#1a5490", "ok": "#1a7a37", "warn": "#b9770e", "err": "#c0392b"}.get(level, "#1a5490")
+        self.action_lbl.configure(foreground=color)
+        lv = {"info": "INFO", "ok": "OK", "warn": "WARN", "err": "ERROR"}.get(level, "INFO")
+        self.log(msg, lv)
+
+    def _pump(self):
+        """后台线程只往队列塞结果，UI 更新统一在主线程做。"""
+        try:
+            while True:
+                kind, payload = self.msgq.get_nowait()
+                if kind == "log":
+                    if self._log_matches_filter(payload):
+                        self.logtxt.insert("end", payload + "\n")
+                        self.logtxt.see("end")
+                elif kind == "channels":
+                    self.data = payload
+                    self._render_channels()
+                    self.log("渠道检测完成：总体 {}".format(payload.get("severity")))
+                elif kind == "test":
+                    for line in payload:
+                        self.logtxt.insert("end", line + "\n")
+                    self.logtxt.see("end")
+                elif kind == "status":
+                    self.status_var.set(payload)
+        except queue.Empty:
+            pass
+        self.root.after(150, self._pump)
+
+    def _open_log(self):
+        try:
+            os.startfile(LOG)  # noqa: S606  Windows 打开文本，非外部执行命令
+        except OSError:
+            self.feedback("日志文件尚未生成", "warn")
+
+    def _log_matches_filter(self, ln):
+        """一行日志是否匹配当前级别/关键词筛选。"""
+        if not hasattr(self, "log_level_var"):
+            return True
+        lvl = self.log_level_var.get()
+        kw = self.log_search_var.get().strip().lower()
+        if lvl != "全部":
+            tag = "INFO"
+            if ln.startswith("[") and "]" in ln:
+                rest = ln.split("]", 1)[1]
+                if rest.startswith("["):
+                    tag = rest[1:].split("]", 1)[0]
+            if tag != lvl:
+                return False
+        if kw and kw not in ln.lower():
+            return False
+        return True
+
+    def _filtered_log_lines(self):
+        """从 controller.log 读全部行，按级别 + 关键词筛选。"""
+        try:
+            with open(LOG, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            return []
+        return [ln for ln in lines if self._log_matches_filter(ln)]
+
+    def _load_log_file(self):
+        """按当前筛选条件把文件日志载入显示区。"""
+        lines = self._filtered_log_lines()
+        self.logtxt.delete("1.0", "end")
+        if lines:
+            self.logtxt.insert("end", "\n".join(lines) + "\n")
+        self.logtxt.see("end")
+        self.log_count_var.set("{} 行".format(len(lines)))
+        self.feedback("日志筛选完成：{} 行（级别 {}）".format(len(lines), self.log_level_var.get()))
+
+    def _export_log(self):
+        """把当前筛选结果导出为 TXT（另存到软件目录）。"""
+        lines = self._filtered_log_lines()
+        if not lines:
+            self.feedback("没有可导出的日志", "warn")
+            return
+        name = "controller-export-{}.txt".format(datetime.now().strftime("%Y%m%d_%H%M%S"))
+        path = os.path.join(BASE_DIR, name)
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            self.feedback("日志已导出：{}（{} 行）".format(name, len(lines)), "ok")
+        except OSError as exc:
+            self.feedback("导出失败：{}".format(exc), "err")
+
+    def _clear_log_view(self):
+        """只清空显示区，不删磁盘日志文件（避免误删历史）。"""
+        self.logtxt.delete("1.0", "end")
+        self.log_count_var.set("显示已清空（文件保留）")
+        self.feedback("已清空日志显示区，磁盘文件未删除", "warn")
+
+    # ------------------------------------------------------------ 自动刷新
+    def _toggle_auto(self):
+        if self.auto_var.get():
+            self.feedback("已开启自动检测（每 20 分钟）", "ok")
+            self.auto_job = self.root.after(1200000, self._auto_tick)
+        else:
+            if self.auto_job:
+                self.root.after_cancel(self.auto_job)
+                self.auto_job = None
+            self.feedback("已关闭自动检测", "warn")
+
+    def _auto_tick(self):
+        if self.auto_var.get():
+            self.refresh_channels()
+            self.auto_job = self.root.after(1200000, self._auto_tick)
+
+    # ------------------------------------------------------------ 价格刷新
+    def refresh_prices(self):
+        """点按钮才联网抓两站模型广场官方价，后台执行，不卡界面。"""
+        self.feedback("价格刷新中：登录两站抓模型广场官方价…")
+
+        def job():
+            return mp.fetch()
+
+        def done(doc):
+            self.price_doc = doc
+            self._render_prices()
+            self._render_recommend()
+            self._draw_chart()
+            n = len(doc.get("prices") or {})
+            self.feedback("价格已刷新：{} 个模型官方价，按你的分组倍率折算每千 token".format(n), "ok")
+
+        self._run_bg(job, done, "价格刷新失败")
+
+    # ------------------------------------------------------------ 渠道检测
+    def refresh_channels(self):
+        self.status_var.set("检测中…")
+        self.feedback("检测中：登录两站读渠道与分组（只读，不发 chat 请求）…")
+
+        def job():
+            accounts = load_json(cc.ACCOUNTS, {})
+            cc.SITE_URL = {k: accounts[k]["base_url"] for k in ("checkin", "lottery") if k in accounts}
+            data = cc.check_all()
+            return data
+
+        def done(data):
+            sev = data.get("severity")
+            color = {"OK": "#1a7a37", "WARNING": "#b9770e", "CRITICAL": "#c0392b"}.get(sev, "#555")
+            self.status_var.set("总体 {}".format(sev))
+            self.status_lbl.configure(foreground=color)
+            self.msgq.put(("channels", data))
+            self.feedback("检测完成：总体 {}（渠道表已刷新）".format(sev),
+                          "ok" if sev == "OK" else "warn")
+
+        self._run_bg(job, done, "渠道检测失败")
+
+    def _render_channels(self):
+        self.ch.delete(*self.ch.get_children())
+        if not self.data:
+            return
+        for key, result in (self.data.get("sites") or {}).items():
+            sname = self.site_by_key.get(key, {}).get("name", key)
+            groups = result.get("groups") or []
+            for row in result.get("rate_matrix") or []:
+                g = cc.match_group(row.get("group_name") or "", groups, row.get("group_id"))
+                mygroup = g["name"] if g else "-"
+                health = row.get("health") or "-"
+                tag = "mine" if g else ""
+                if health in ("critical", "error"):
+                    tag = "bad"
+                elif health in ("warning", "degraded"):
+                    tag = "warn"
+                self.ch.insert("", "end", values=(
+                    sname, mygroup, row.get("platform") or "-", row.get("model") or "-",
+                    cc.pct(row.get("success")), cc.health_label(health)), tags=(tag,))
+
+    # ------------------------------------------------------------ 模型表
+    def _render_models(self):
+        self.tv.delete(*self.tv.get_children())
+        cfg = self.cfg
+        locked = set(cfg.get("locked_keys") or [])
+        pinned = set(cfg.get("pinned_model_ids") or [])
+        target = self._chosen_tier()
+        target_plat = target.get("platform") if target else None
+        target_rate = float(target.get("rate")) if target and target.get("rate") is not None else None
+        prices = (self.price_doc.get("prices") or {})
+
+        # 已接入模型（models.json）按 id 索引；未接入的用广场官方价 + 平台默认档展示
+        connected = {m.get("id"): m for m in self.models}
+        plat_order = list((cfg.get("platforms") or {}).keys())
+        others_order = ["grok", "zhipu", "gemini", "deepseek"]
+        order = {p: i for i, p in enumerate(plat_order + others_order)}
+
+        def sort_key(mid):
+            meta = prices.get(mid) or {}
+            plat = meta.get("platform") or "-"
+            return (order.get(plat, 99), mid.lower())  # 按平台聚在一起，再按名字排
+
+        for mid in sorted(prices.keys(), key=sort_key):
+            meta = prices.get(mid) or {}
+            plat = meta.get("platform") or "-"
+            official = meta
+
+            m = connected.get(mid)
+            if m:
+                key = m.get("apiKey") or ""
+                tier = tier_of_key(cfg, key)
+                label = tier.get("group") if tier else "锁定/未登记"
+                pr = self.price_rows.get(mid) or {}
+                price_text = "{} / {}".format(pr.get("input_text", "-"), pr.get("output_text", "-"))
+                status = "已接入"
+                key_text, url_text = mask(key), m.get("url") or ""
+                p = self.pending.get(mid)
+                mark = "●" if p else "○"
+                if p:
+                    tags = ("pending",)
+                elif key in locked or mid in pinned:
+                    tags = ("locked",)
+                else:
+                    tags = ()
+            else:
+                # 未接入：按该平台最低倍率档给参考价，供比价
+                label = "未接入"
+                ladder = cfg.get("platforms", {}).get(plat, [])
+                ref_rate = min((float(t.get("rate") or 0) for t in ladder), default=None) if ladder else None
+                ref_in = mp.per_k_token(official.get("input_price"), ref_rate)
+                ref_out = mp.per_k_token(official.get("output_price"), ref_rate)
+                price_text = "{} / {}".format(
+                    mp.fmt_price(ref_in) if ref_in is not None else "-",
+                    mp.fmt_price(ref_out) if ref_out is not None else "-")
+                status = "未接入"
+                key_text = url_text = "-"
+                mark = " "
+                tags = ("offline",)
+
+            # 目标差价（仅已接入 + 同平台 + 有当前档位）
+            diff_text = "-"
+            if m and target and target_plat == plat and target_rate is not None:
+                cur_tier = tier_of_key(cfg, m.get("apiKey"))
+                if cur_tier and cur_tier.get("rate") is not None:
+                    cur_rate = float(cur_tier.get("rate") or 0)
+                    if abs(target_rate - cur_rate) < 1e-9:
+                        diff_text = "同倍率"
+                    else:
+                        d_in = mp.per_k_token(official.get("input_price"), target_rate - cur_rate)
+                        d_out = mp.per_k_token(official.get("output_price"), target_rate - cur_rate)
+                        d_in = d_in * mp.USD_TO_CNY if d_in is not None else None
+                        d_out = d_out * mp.USD_TO_CNY if d_out is not None else None
+                        if d_in is not None and d_out is not None:
+                            diff_text = "{} / {}".format(
+                                "¥{:+.5f}".format(d_in), "¥{:+.5f}".format(d_out))
+                            tags = ("dear",) if d_in > 0 else ("cheap",)
+
+            self.tv.insert("", "end", values=(
+                mark, mid, plat, status, label, price_text, diff_text, key_text, url_text),
+                tags=tags)
+
+    # ------------------------------------------------------------ 数据源设置
+    def _render_sources(self, keep=False):
+        """数据源设置页：列出所有榜，勾选启用 + 顺序=优先级。
+        keep=True 时用现有 _src_list 重绘（不重读磁盘，避免覆盖未保存的改动）。"""
+        if not hasattr(self, "src_tv"):
+            return
+        self.src_tv.delete(*self.src_tv.get_children())
+        if not keep or not getattr(self, "_src_list", None):
+            srcs, _, _ = mrec.load_sources()
+            self._src_list = [dict(s) for s in srcs]  # 工作副本，保存才写盘
+        for s in self._src_list:
+            src = mrec._ALL_BOARDS.get(s["key"], ("", "", ""))[2]
+            self.src_tv.insert("", "end", values=(
+                "✔" if s["enabled"] else "—", s["name"], s["unit"], src),
+                tags=("on" if s["enabled"] else "off",))
+        n_on = sum(1 for s in self._src_list if s["enabled"])
+        self.src_status_var.set("已启用 {}/{} 个榜".format(n_on, len(self._src_list)))
+
+    def _toggle_source_row(self, event=None):
+        sel = self.src_tv.selection()
+        if not sel:
+            self.feedback("先选中一个数据源", "warn")
+            return
+        i = self.src_tv.index(sel[0])
+        self._src_list[i]["enabled"] = not self._src_list[i]["enabled"]
+        self._render_sources(keep=True)
+        # 保持选中
+        kids = self.src_tv.get_children()
+        if i < len(kids):
+            self.src_tv.selection_set(kids[i])
+
+    def _move_source(self, delta):
+        sel = self.src_tv.selection()
+        if not sel:
+            self.feedback("先选中一个数据源", "warn")
+            return
+        i = self.src_tv.index(sel[0])
+        j = i + delta
+        if j < 0 or j >= len(self._src_list):
+            return
+        self._src_list[i], self._src_list[j] = self._src_list[j], self._src_list[i]
+        self._render_sources(keep=True)
+        kids = self.src_tv.get_children()
+        if j < len(kids):
+            self.src_tv.selection_set(kids[j])
+
+    def _all_sources(self, enabled):
+        for s in self._src_list:
+            s["enabled"] = enabled
+        self._render_sources(keep=True)
+
+    def _save_sources(self):
+        n_on = sum(1 for s in self._src_list if s.get("enabled"))
+        if n_on == 0:
+            self.feedback("至少启用一个数据源", "warn")
+            return
+        mrec.save_sources(self._src_list)
+        # 刷新模块级 BOARDS/KIND_RANK（图表下拉 + 推荐优先级）
+        mrec.BOARDS = mrec.active_boards()
+        mrec.KIND_RANK = mrec.load_sources()[2]
+        self._render_sources()
+        self._render_recommend()
+        # 重建图表下拉选项（只列启用的榜）
+        if hasattr(self, "chart_board_combo"):
+            keys = list(mrec.BOARDS.keys())
+            self._board_keys = keys
+            names = ["{}={}".format(k, v[0]) for k, v in mrec.BOARDS.items()]
+            self.chart_board_combo.configure(values=names)
+            old = self.chart_board_var.get().split("=")[0]
+            pick = old if old in keys else (keys[0] if keys else "")
+            self.chart_board_var.set("{}={}".format(pick, mrec.BOARDS[pick][0]) if pick else "")
+        self._draw_chart()
+        self.feedback("数据源已保存：启用 {} 个榜，推荐/图表已刷新".format(n_on), "ok")
+        self.src_status_var.set("已保存 ✔ 启用 {}/{}".format(n_on, len(self._src_list)))
+
+    def _render_recommend(self):
+        """模型推荐页：每平台 性能/性价比/综合 三个。"""
+        if not hasattr(self, "rec_tv"):
+            return
+        self.rec_tv.delete(*self.rec_tv.get_children())
+        rows = mrec.load_rows()
+        if not rows:
+            self.rec_tv.insert("", "end", values=(
+                "-", "-", "无数据：点顶栏『刷新价格』抓模型广场", "-", "-", "-"))
+            return
+        cfg = load_json(CFG, {})
+        rec = mrec.recommend(mrec.build(rows, cfg))
+        tag_of = {"性能优先": "perf", "性价比": "value", "综合": "overall"}
+        for plat in mrec.PLAT_ORDER:
+            for p in rec.get(plat, []):
+                gs = sorted({g["name"] for g in p["groups"]})
+                rate = "" if p.get("rate") is None else " ×{}".format(p["rate"])
+                obj = "" if p.get("objective") is None else " 旧客观{:.1f}".format(p["objective"])
+                tag = {"aa_intelligence_v5": "AA", "eci": "ECI", "ramp_swe_v2": "Ramp",
+                       "webdev_arena": "WebDev", "design_arena": "Design",
+                       "image2html_arena": "I2H", "agent": "agent", "arena": "偏好"}.get(p.get("ability_kind"), "能力")
+                detail = "{}{:.1f}{} | {}{}".format(tag, p["ability"], obj, "、".join(gs[:4]), rate)
+                self.rec_tv.insert("", "end", values=(
+                    plat, p["label"], p["model"], "位次{:.0f}".format(p["relative"]),
+                    "${:.5f}".format(p["actual_k"]), detail),
+                    tags=(tag_of.get(p["label"], ""),))
+
+    def _on_board_change(self, event=None):
+        s = self.chart_board_var.get()
+        key = s.split("=")[0] if "=" in s else s
+        if key in self._board_keys:
+            self.chart_board_info.set("已切换：{}（{}）".format(
+                mrec.BOARDS[key][0], mrec.BOARDS[key][1]))
+            self._draw_chart()
+
+    def _draw_chart(self):
+        """能力价格图：散点 + 每平台帕累托前沿线 + 推荐点标注。按选定榜画，不跨榜混排。"""
+        if not hasattr(self, "chart_canvas"):
+            return
+        c = self.chart_canvas
+        c.delete("all")
+        self.chart_tip = None
+        self._chart_hits = []  # (x, y, s) 供鼠标命中
+        W, H = c.winfo_width(), c.winfo_height()
+        if W < 100 or H < 100:
+            return
+        import math
+        rows = mrec.load_rows()
+        if not rows:
+            c.create_text(W // 2, H // 2, text="无数据：点顶栏『刷新价格』", fill="#888")
+            return
+        # 倍率数据不完整时不出图——不用官方价冒充"你的价"误导
+        if not any(r.get("rate") is not None for r in rows):
+            c.create_text(W // 2, H // 2 - 10,
+                          text="等待分组倍率数据…", fill="#8e44ad",
+                          font=("Microsoft YaHei UI", 12, "bold"))
+            c.create_text(W // 2, H // 2 + 16,
+                          text="点顶栏『刷新价格』抓两站模型广场，拿到倍率后再画图",
+                          fill="#888", font=("Microsoft YaHei UI", 10))
+            return
+        board_sel = self.chart_board_var.get().split("=")[0] if hasattr(self, "chart_board_var") else "eci"
+        if board_sel not in mrec.BOARDS:
+            board_sel = "eci"
+        scored = mrec.build(rows, load_json(CFG, {}), board=board_sel)
+        if not scored:
+            c.create_text(W // 2, H // 2,
+                          text="『{}』榜无匹配模型：换一个榜或点『刷新价格』".format(mrec.BOARDS[board_sel][0]),
+                          fill="#888")
+            return
+        rec = mrec.recommend(scored)
+
+        color = {"openai": "#185FA5", "anthropic": "#534AB7", "grok": "#993C1D",
+                 "deepseek": "#0F6E56", "zhipu": "#BA7517", "gemini": "#993556"}
+        rcolor = {"性能优先": "#A32D2D", "性价比": "#1A7A37", "综合": "#7F77DD"}
+        # 三种能力榜量纲不同，分榜分层画：形状区分，各榜独立前沿线
+        kind_shape = {"eci": "oval", "ramp": "rect", "agent": "triangle"}
+        kind_label = {"eci": "ECI(难度分)", "ramp": "Ramp(代码pass@1)", "agent": "agent(任务成功率)"}
+        L, R, T, B = 78, 30, 34, 56
+        pw, ph = W - L - R, H - T - B
+        xs = [math.log10(max(s["actual_k"], 1e-9)) for s in scored]
+        lo, hi = min(xs), max(xs)
+        if hi == lo:
+            hi = lo + 1
+        ylo, yhi = -5, 105  # 平台内能力百分位 0-100
+        def X(v):
+            return L + (math.log10(max(v, 1e-9)) - lo) / (hi - lo) * pw
+        def Y(v):
+            return T + (yhi - v) / (yhi - ylo) * ph
+
+        # 网格 + 轴
+        for gy in range(0, 101, 20):
+            c.create_line(L, Y(gy), W - R, Y(gy), fill="#ECECEC")
+            c.create_text(L - 6, Y(gy), text=str(gy), anchor="e", fill="#666", font=("Consolas", 9))
+        c.create_line(L, T, L, H - B, fill="#999")
+        c.create_line(L, H - B, W - R, H - B, fill="#999")
+        c.create_text(W // 2, H - 12, text="你实际付的价（美元 / 1K token，对数刻度 → 越左越便宜）", fill="#444", font=("Microsoft YaHei UI", 10))
+        c.create_text(14, T - 12, text="本榜内位次%", anchor="w", fill="#444", font=("Microsoft YaHei UI", 10))
+        # x 刻度
+        step = (hi - lo) / 6
+        for i in range(7):
+            lx = lo + step * i
+            price = 10 ** lx
+            c.create_text(X(price), H - B + 14, text="${:.5f}".format(price), anchor="n", fill="#666", font=("Consolas", 8))
+
+        plat_of = {}
+        def marker(x, y, kind, col, r=3, outline=""):
+            """按榜形状画点：ECI圆 / Ramp方 / agent三角。"""
+            sh = kind_shape.get(kind, "oval")
+            if sh == "rect":
+                return c.create_rectangle(x-r, y-r, x+r, y+r, fill=col if not outline else "", outline=outline or col, width=1 if outline else 0)
+            if sh == "triangle":
+                return c.create_polygon(x, y-r, x-r, y+r, x+r, y+r,
+                                        fill=col if not outline else "", outline=outline or col)
+            return c.create_oval(x-r, y-r, x+r, y+r, fill=col if not outline else "", outline=outline or col)
+
+        # 散点：按榜形状，颜色按平台
+        for s in scored:
+            plat_of[s["model"]] = s["platform"]
+            col = color.get(s["platform"], "#888")
+            x, y = X(s["actual_k"]), Y(s["relative"])
+            marker(x, y, s.get("ability_kind"), col, r=3)
+            self._chart_hits.append((x, y, s))
+
+        # 帕累托前沿线：按 (平台, 榜) 分组，同榜内价格升序取每次刷新最高分
+        # 绝不能跨榜连线——量纲不同，跨榜"前沿"是假的
+        fgroups = {}
+        for s in scored:
+            fgroups.setdefault((s["platform"], s.get("ability_kind", "agent")), []).append(s)
+        for (plat, kind), pts0 in fgroups.items():
+            pts = sorted(pts0, key=lambda s: s["actual_k"])
+            front, best = [], -1
+            for s in pts:
+                if s["relative"] > best:
+                    front.append(s)
+                    best = s["relative"]
+            if len(front) >= 2:
+                coords = []
+                for s in front:
+                    coords += [X(s["actual_k"]), Y(s["relative"])]
+                c.create_line(coords, fill=color.get(plat, "#888"), width=2, smooth=False, dash=(4, 2) if kind != "eci" else None)
+            for s in front:
+                x, y = X(s["actual_k"]), Y(s["relative"])
+                marker(x, y, kind, color.get(plat, "#888"), r=5, outline=color.get(plat, "#888"))
+
+        # 推荐点：大圈 + 标签
+        seen = set()
+        for plat in mrec.PLAT_ORDER:
+            for r in rec.get(plat, []):
+                key = (plat, r["model"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                x, y = X(r["actual_k"]), Y(r["relative"])
+                rc = rcolor.get(r["label"], "#333")
+                c.create_oval(x - 7, y - 7, x + 7, y + 7, fill="white", outline=rc, width=2)
+                short = r["model"].replace("gpt-", "g").replace("claude-", "c").replace("gemini-", "gm")
+                c.create_text(x + 9, y - 8, text=short[:14], anchor="w", fill=rc, font=("Consolas", 8))
+
+        # 图例：单榜模式——顶部显示当前榜，下半=推荐标记颜色
+        lx, ly = W - R - 165, T + 6
+        c.create_text(lx, ly + 4, text="榜：{}".format(mrec.BOARDS[board_sel][0]),
+                      anchor="w", fill="#333", font=("Microsoft YaHei UI", 9, "bold"))
+        c.create_text(lx, ly + 19, text=mrec.BOARDS[board_sel][1],
+                      anchor="w", fill="#666", font=("Microsoft YaHei UI", 8))
+        c.create_text(lx, ly + 34, text="颜色=平台；虚线=前沿", anchor="w",
+                      fill="#666", font=("Microsoft YaHei UI", 8))
+        for i, (lab, col) in enumerate(rcolor.items()):
+            yy = ly + 52 + i * 15
+            c.create_oval(lx, yy, lx + 9, yy + 9, outline=col, width=2)
+            c.create_text(lx + 14, yy + 4, text=lab, anchor="w", fill="#444", font=("Microsoft YaHei UI", 8))
+
+    def _chart_hit_at(self, mx, my):
+        """找鼠标附近的点（≤12px），返回 (x, y, s) 或 None。"""
+        hits = getattr(self, "_chart_hits", [])
+        if not hits:
+            return None
+        best, bd = None, 13 * 13
+        for h in hits:
+            d = (h[0] - mx) ** 2 + (h[1] - my) ** 2
+            if d < bd:
+                best, bd = h, d
+        return best
+
+    def _chart_clear_tip(self):
+        c = getattr(self, "chart_canvas", None)
+        if c and getattr(self, "chart_tip", None):
+            c.delete(self.chart_tip)
+            self.chart_tip = None
+
+    def _chart_motion(self, event):
+        """鼠标悬停显示该模型属于哪些分组（带倍率），供决定切换。"""
+        if not hasattr(self, "chart_tip"):
+            self.chart_tip = None
+        hit = self._chart_hit_at(event.x, event.y)
+        c = self.chart_canvas
+        if self.chart_tip:
+            c.delete(self.chart_tip)
+            self.chart_tip = None
+        c.configure(cursor="")
+        if not hit:
+            return
+        c.configure(cursor="hand2")
+        s = hit[2]
+        connected = any(m.get("id") == s["model"] for m in self.models)
+        gs = sorted({(g.get("name") or "?", g.get("rate")) for g in s.get("groups") or []},
+                    key=lambda x: (x[1] is None, x[1] or 0))
+        obj = "" if s.get("objective") is None else " | 旧客观 {:.1f}".format(s["objective"])
+        tag = {"aa_intelligence_v5": "AA", "eci": "ECI", "ramp_swe_v2": "Ramp",
+               "webdev_arena": "WebDev", "design_arena": "Design",
+               "image2html_arena": "I2H", "agent": "agent", "arena": "偏好"}.get(s.get("ability_kind"), "能力")
+        lines = ["{} · {}".format(s["platform"], s["model"]),
+                 "{} {:.1f}（位次{:.0f}%）{} | 你的价 ${:.5f}/1K".format(
+                     tag, s["ability"], s.get("relative", 0), obj, s["actual_k"]),
+                 "来源：{}".format(s.get("source", "")),
+                 "状态：{}".format("已接入 models.json" if connected else "未接入，仅供比价"),
+                 "可见分组（{} 个）：".format(len(gs))]
+        for name, rate in gs[:8]:
+            lines.append("  · {}  ×{}".format(name, "" if rate is None else rate))
+        if len(gs) > 8:
+            lines.append("  … 另有 {} 个".format(len(gs) - 8))
+        if connected:
+            lines.append("[单击] 跳到「模型与切换」并选中")
+        x = min(max(hit[0] + 14, 8), c.winfo_width() - 300)
+        y = min(max(hit[1] - 12, 8), c.winfo_height() - (18 * len(lines) + 16))
+        self.chart_tip = c.create_text(
+            x, y, anchor="nw", text="\n".join(lines), justify="left",
+            fill="#222", font=("Microsoft YaHei UI", 9),
+            tags=("tip",))
+
+    def _chart_click(self, event):
+        """单击散点：切到「模型与切换」页并选中该模型（仅已接入）。"""
+        hit = self._chart_hit_at(event.x, event.y)
+        if not hit:
+            return
+        mid = hit[2]["model"]
+        if not any(m.get("id") == mid for m in self.models):
+            self.feedback("{} 未接入 models.json，不能切换".format(mid), "warn")
+            return
+        nb = getattr(self, "_notebook", None)
+        if nb:
+            for i in range(nb.index("end")):
+                if nb.tab(i, "text") == "模型与切换":
+                    nb.select(i)
+                    break
+        self.tv.selection_remove(self.tv.selection())
+        for iid in self.tv.get_children():
+            v = self.tv.item(iid, "values")
+            if len(v) > 1 and v[1] == mid:
+                self.tv.selection_set(iid)
+                self.tv.see(iid)
+                break
+        self.feedback("已选中 {}：选目标档位 → 暂存 → 推送".format(mid), "ok")
+
+    def _render_usage_cost(self):
+        """Tab6：从 /usage 聚合"你实际付的单价"，并与 GPT/DS 比价。"""
+        if not hasattr(self, "uc_tv"):
+            return
+        self.uc_tv.delete(*self.uc_tv.get_children())
+        days = self.usage_days_var.get()
+        n = {"全部": None, "近1天": 1, "近7天": 7, "近30天": 30}.get(days)
+        items = ucost.load(days=n)
+        # 当前口径对比：默认组倍率，排除促销
+        g = ucost.cost_at('gpt-6.1-terra', '福利全模型不降智商', 0.045, items)
+        d = ucost.cost_at('deepseek-v4.1-flash', 'Deepseek《常规》', 0.055, items)
+        if g and d:
+            ratio = d['per_k'] / g['per_k'] if g['per_k'] else 0
+            self.cur_cmp_var.set(
+                "gpt-6.1-terra(×0.045) ${:.7f}/1K  vs  ds-v4.1-flash(×0.055) ${:.7f}/1K"
+                "  →  GPT 便宜 {:.1f}x（cache {:.0f}% vs {:.0f}%）".format(
+                    g['per_k'], d['per_k'], ratio, g['cache_ratio'], d['cache_ratio']))
+        else:
+            self.cur_cmp_var.set("当前口径对比：缺广场价或 /usage 数据")
+        rows = ucost.aggregate(items)
+        if not rows:
+            self.uc_tv.insert("", "end", values=(
+                "无 /usage 数据：点顶栏『刷新检测』抓取", "-", "-", "-", "-", "-", "-"))
+            self.usage_cmp_var.set("")
+            return
+        # 找出最低价，给最便宜的模型标绿、最贵标红
+        lo = rows[0]["actual_per_k"]
+        hi = rows[-1]["actual_per_k"]
+        for r in rows:
+            tag = "cheap" if r["actual_per_k"] <= lo * 1.5 else (
+                "dear" if r["actual_per_k"] >= hi * 0.7 else ())
+            self.uc_tv.insert("", "end", values=(
+                r["model"], r["calls"], "{:.1f}".format(r["tokens"] / 1e6),
+                "${:.7f}".format(r["actual_per_k"]),
+                "${:.7f}".format(r["listed_per_k"]),
+                "{:.0f}%".format(r["cache_ratio"]),
+                ",".join("×{}".format(x) for x in r["rates"]) or "-"), tags=(tag,))
+        c = ucost.compare(rows)
+        if c.get("ratio") is not None:
+            if c["ratio"] < 1:
+                verdict = "GPT最便宜比DS便宜{:.1f}倍".format(1 / c["ratio"])
+            else:
+                verdict = "DS最便宜比GPT便宜{:.1f}倍".format(c["ratio"])
+            self.usage_cmp_var.set("{} | 实际 ${:.7f} vs ${:.7f}/1K".format(
+                verdict, c.get("gpt_min", 0), c.get("ds_min", 0)))
+
+    def _render_prices(self):
+        """刷新价格表 + 模型表里的价格列（两处口径一致）。"""
+        if not hasattr(self, "price_tv"):
+            return
+        rows = self._rebuild_price_rows()
+        self.price_tv.delete(*self.price_tv.get_children())
+        for r in rows:
+            self.price_tv.insert("", "end", values=(
+                r["id"], r["group"] or "锁定/未登记",
+                "" if r["rate"] is None else "×{}".format(r["rate"]),
+                r["input_text"], r["output_text"]))
+        # 模型表的价格列同步重绘（不动选择状态）
+        self._redraw_models_keep_selection()
+
+    def _on_tv_click(self, event):
+        """点第一列（✓）切换勾选，避免只能靠拖拽多选。"""
+        if self.tv.identify_column(event.x) != "#1":
+            return
+        row = self.tv.identify_row(event.y)
+        if not row:
+            return
+        # 未接入模型只能比价，不能勾选推送
+        v = self.tv.item(row, "values")
+        if len(v) > 3 and v[3] == "未接入":
+            self.feedback("{} 未接入 models.json，仅供比价，不能切换".format(v[1]), "warn")
+            return "break"
+        cur = set(self.tv.selection())
+        if row in cur:
+            cur.discard(row)
+        else:
+            cur.add(row)
+        self.tv.selection_set(tuple(cur))
+        self.feedback("已选 {} 个模型".format(len(cur)))
+        return "break"
+
+    def _clear_selection(self):
+        self.tv.selection_remove(self.tv.selection())
+        self.feedback("已清空选择")
+
+    def _selected_ids(self):
+        ids = []
+        for iid in self.tv.selection():
+            v = self.tv.item(iid, "values")
+            if len(v) >= 4 and v[3] != "未接入":
+                ids.append(v[1])
+        return ids
+
+    def _select_platform(self, plat):
+        to_sel = []
+        skipped = 0
+        for iid in self.tv.get_children():
+            v = self.tv.item(iid, "values")
+            if v[2] == plat:
+                if len(v) > 3 and v[3] == "未接入":
+                    skipped += 1
+                    continue
+                to_sel.append(iid)
+        self.tv.selection_set(tuple(to_sel))
+        msg = "全选 {}：已选 {} 个已接入模型".format(plat, len(to_sel))
+        if skipped:
+            msg += "（跳过 {} 个未接入，仅供比价）".format(skipped)
+        self.feedback(msg)
+
+    def _current_platform(self):
+        return self.plat_var.get() or (self.platforms[0] if self.platforms else "")
+
+    def _redraw_models_keep_selection(self):
+        selected = {self.tv.item(i, "values")[1] for i in self.tv.selection()}
+        self._render_models()
+        for i in self.tv.get_children():
+            if self.tv.item(i, "values")[1] in selected:
+                self.tv.selection_add(i)
+
+    def _on_platform_change(self, event=None):
+        plat = self._current_platform()
+        self._refresh_tiers()
+        self._redraw_models_keep_selection()
+        n = len(self._tiers_cache)
+        self.feedback("平台 {}：{} 个档位可选（差价列已按此平台目标档更新）".format(plat, n))
+
+    def _on_tier_change(self, event=None):
+        tier = self._chosen_tier()
+        self._redraw_models_keep_selection()
+        if tier:
+            # 找一个已接入同平台模型，把它的差价直接报出来，让"更新了"看得见
+            sample = ""
+            plat = tier.get("platform")
+            for m in self.models:
+                if platform_of(m, self.cfg) != plat:
+                    continue
+                cur = tier_of_key(self.cfg, m.get("apiKey"))
+                if not cur or cur.get("rate") is None or tier.get("rate") is None:
+                    continue
+                d = float(tier["rate"]) - float(cur["rate"])
+                if abs(d) < 1e-9:
+                    continue
+                official = (self.price_doc.get("prices") or {}).get(m.get("id")) or {}
+                delta = mp.per_k_token(official.get("input_price"), d)
+                if delta is not None:
+                    sample = " | 例 {} 输入 {}".format(m.get("id"), "¥{:+.5f}/1K".format(delta * mp.USD_TO_CNY))
+                    break
+            self.feedback("目标档位：{}（×{}）{}　红=更贵 绿=更便宜".format(
+                tier.get("group") or tier.get("label"), tier.get("rate"), sample))
+
+    def _refresh_tiers(self):
+        plat = self._current_platform()
+        ladder = sorted(self.cfg.get("platforms", {}).get(plat, []), key=lambda x: x["rate"])
+        labels = ["{} | ×{}".format(t.get("group") or t.get("label"), t.get("rate")) for t in ladder]
+        self.tier_cb.configure(values=labels)
+        if labels:
+            # 默认选一个与该平台当前在用档位「不同倍率」的档，避免打开全是"同倍率"看不到效果
+            in_use = set()
+            for m in self.models:
+                if platform_of(m, self.cfg) == plat:
+                    t = tier_of_key(self.cfg, m.get("apiKey"))
+                    if t and t.get("rate") is not None:
+                        in_use.add(float(t["rate"]))
+            pick = 0
+            for i, t in enumerate(ladder):
+                if t.get("rate") is not None and float(t["rate"]) not in in_use:
+                    pick = i
+                    break
+            self.tier_cb.current(pick)
+        else:
+            self.tier_var.set("")
+        self._tiers_cache = ladder
+
+    def _chosen_tier(self):
+        idx = self.tier_cb.current()
+        ladder = getattr(self, "_tiers_cache", [])
+        if idx is None or idx < 0 or idx >= len(ladder):
+            return None
+        plat = self._current_platform()
+        t = dict(ladder[idx])
+        t["platform"] = plat
+        return t
+
+    # ------------------------------------------------------------ 待推送
+    def apply_selected(self):
+        tier = self._chosen_tier()
+        if not tier:
+            self.log("没有可选的目标档位")
+            return
+        ids = self._selected_ids()
+        if not ids:
+            self.log("请先在模型列表里选中至少一个模型")
+            return
+        n = 0
+        for mid in ids:
+            if self._stage(mid, tier):
+                n += 1
+        self._render_models()
+        self._render_pending()
+        self.feedback("已暂存 {} 个模型 → {}（尚未写盘，可点推送）".format(
+            n, tier.get("group") or tier.get("label")), "ok" if n else "warn")
+
+    def apply_group(self):
+        tier = self._chosen_tier()
+        if not tier:
+            self.log("没有可选的目标档位")
+            return
+        plat = tier["platform"]
+        locked = set(self.cfg.get("locked_keys") or [])
+        n = 0
+        skipped = 0
+        for m in self.models:
+            if platform_of(m, self.cfg) != plat:
+                continue
+            if (m.get("apiKey") or "") in locked:
+                skipped += 1
+                continue
+            if self._stage(m.get("id"), tier):
+                n += 1
+        self._render_models()
+        self._render_pending()
+        self.feedback("{} 整组暂存 {} 个 → {}；锁定 key 跳过 {} 个".format(
+            plat, n, tier.get("group") or tier.get("label"), skipped), "ok" if n else "warn")
+
+    def _stage(self, mid, tier):
+        m = next((x for x in self.models if x.get("id") == mid), None)
+        if not m:
+            return False
+        if (m.get("apiKey") or "") == tier.get("key") and (m.get("url") or "") == tier.get("url"):
+            self.pending.pop(mid, None)
+            return False
+        old = tier_of_key(self.cfg, m.get("apiKey"))
+        self.pending[mid] = {
+            "key": tier["key"], "url": tier["url"], "label": tier.get("label"),
+            "group": tier.get("group") or tier.get("label"),
+            "rate": tier.get("rate"),
+            "from_label": (old or {}).get("label") or "锁定/未登记",
+            "from_group": (old or {}).get("group") or (old or {}).get("label") or "锁定/未登记",
+            "from_key": m.get("apiKey") or "",
+        }
+        return True
+
+    def undo_all(self):
+        n = len(self.pending)
+        self.pending.clear()
+        self._render_models()
+        self._render_pending()
+        self.feedback("已撤销全部 {} 项待推送变更".format(n), "warn")
+
+    def _render_pending(self):
+        self.pv.delete(*self.pv.get_children())
+        for mid, p in self.pending.items():
+            note = "key {} → {}".format(mask(p.get("from_key") or ""), mask(p.get("key")))
+            # 目标单价：该模型官方价 × 目标档位倍率
+            pr = (self.price_doc.get("prices") or {}).get(mid) or {}
+            rate = p.get("rate")
+            target_in = mp.per_k_token(pr.get("input_price"), rate)
+            target_out = mp.per_k_token(pr.get("output_price"), rate)
+            price_text = "{} / {}".format(mp.fmt_price(target_in), mp.fmt_price(target_out))
+            self.pv.insert("", "end", values=(
+                mid, p.get("from_group") or p.get("from_label"),
+                p.get("group") or p.get("label"), price_text, note))
+        cnt = len(self.pending)
+        self.hint_var.set("待推送 {} 项".format(cnt) if cnt else "")
+
+    # ------------------------------------------------------------ 自定义实测（任意 URL/key）
+    def _toggle_key_visible(self):
+        cur = self.custom_key_entry.cget("show")
+        self.custom_key_entry.configure(show="" if cur == "•" else "•")
+
+    def test_custom(self):
+        """用界面输入的 URL/key/model 发一次真实 chat 请求。不写 models.json。"""
+        url = self.custom_url_var.get().strip()
+        key = self.custom_key_var.get().strip()
+        model = self.custom_model_var.get().strip()
+        if not url or not key or not model:
+            self.custom_result_var.set("地址、Key、模型都不能为空")
+            self.feedback("自定义实测：地址/Key/模型未填全", "warn")
+            return
+        if not url.startswith("http"):
+            self.custom_result_var.set("地址必须以 http:// 或 https:// 开头")
+            return
+        self.custom_result_var.set("测试中（最多 2 次尝试）…")
+        self.feedback("自定义实测：{} @ {}".format(model, url), "info")
+
+        def work():
+            r = post_chat(url, key, model)
+            if r["ok"]:
+                text = "OK  HTTP {}  {}s  回复：{}".format(r["status"], r["sec"], r["content"][:60])
+                level = "ok"
+            else:
+                text = "FAIL  HTTP {}  {}s  错误：{}".format(r["status"], r["sec"], r["error"][:120])
+                level = "err"
+            def done():
+                self.custom_result_var.set(text)
+                self.feedback("自定义实测 {}：{}".format(model, "OK" if r["ok"] else "FAIL"), level)
+                self.log("[CUSTOM] {} @ {} -> HTTP {} ok={} {}".format(
+                    model, url, r["status"], r["ok"], r["error"][:100]))
+            self.after(0, done)
+        threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------------------ 测试真实请求
+    def test_selected(self):
+        ids = self._selected_ids()
+        if not ids:
+            self.log("请先选中要测试的模型")
+            return
+        target = self.test_target_var.get()
+        jobs = []
+        for mid in ids:
+            m = next((x for x in self.models if x.get("id") == mid), None)
+            if not m:
+                continue
+            p = self.pending.get(mid)
+            if target == "待推送目标" and p:
+                key, url = p["key"], p["url"]
+                group = p.get("group") or p.get("label") or ""
+            else:
+                key, url = m.get("apiKey"), m.get("url")
+                t = tier_of_key(self.cfg, key)
+                group = (t or {}).get("group") or (t or {}).get("label") or ""
+            if not key or not url:
+                self.log("{} 缺少 key/url，跳过".format(mid))
+                continue
+            jobs.append((mid, key, url, group or mid))
+
+        self.feedback("实测中：{} 个模型（{}），请稍候…".format(len(jobs), target))
+
+        def work():
+            lines = []
+            rows = []
+            for mid, key, url, group in jobs:
+                r = post_chat(url, key, mid)
+                rows.append((group, mid, r))
+                flag = "OK " if r["ok"] else "FAIL"
+                lines.append("[TEST] {} {:<26} HTTP={:<4} {}s tries={} {}".format(
+                    flag, mid, r["status"], r["sec"], r["tries"],
+                    r["content"] or r["error"][:60]))
+            ok = sum(1 for _g, _m, r in rows if r["ok"])
+            lines.append("[TEST] 可用 {}/{}".format(ok, len(rows)))
+            if self.write_evidence_var.get() and rows:
+                doc = load_json(LIVE_TEST, {"results": []})
+                index = {(str(x.get("group")), str(x.get("model"))): x for x in doc.get("results", [])}
+                now = datetime.now().astimezone().isoformat(timespec="seconds")
+                for group, mid, r in rows:
+                    index[(str(group), str(mid))] = {
+                        "group": group, "model": mid, "ok": r["ok"], "status": r["status"],
+                        "sec": r["sec"], "error": r.get("error") or "", "tested_at": now}
+                doc["results"] = list(index.values())
+                doc["updated_at"] = now
+                try:
+                    atomic_json(LIVE_TEST, doc)
+                    lines.append("[TEST] 结果已写入 {}".format(os.path.basename(LIVE_TEST)))
+                except OSError as exc:
+                    lines.append("[TEST] 写结果文件失败：{}".format(exc))
+            return lines
+
+        def done(lines):
+            self.msgq.put(("test", lines))
+            summary = next((x for x in reversed(lines) if "可用" in x), "实测完成")
+            self.feedback(summary.replace("[TEST] ", ""))
+
+        self._run_bg(work, done, "实测失败")
+
+    # ------------------------------------------------------------ 推送
+    def push(self):
+        if not self.pending:
+            self.log("没有待推送变更")
+            return
+        # 主动点击才弹确认框（区别于旧的异常提醒弹窗）：确认即写盘
+        preview = "\n".join("  {}：{} → {}".format(
+            mid, p.get("from_group") or p.get("from_label"), p.get("group") or p.get("label"))
+            for mid, p in list(self.pending.items())[:15])
+        if len(self.pending) > 15:
+            preview += "\n  … 另有 {} 项".format(len(self.pending) - 15)
+        ok = messagebox.askyesno(
+            "确认推送到 WorkBuddy",
+            "即将推送 {} 个模型到 models.json（写回前自动备份原文件）：\n\n{}\n\n确认继续？".format(
+                len(self.pending), preview), parent=self.root)
+        if not ok:
+            self.feedback("已取消推送（未写盘）", "warn")
+            return
+
+        new_models = json.loads(json.dumps(self.models))  # 深拷贝
+        changed = []
+        for m in new_models:
+            p = self.pending.get(m.get("id"))
+            if not p:
+                continue
+            m["apiKey"] = p["key"]
+            m["url"] = p["url"]
+            new_name = re.sub(r"（[^（）]*）\s*$", "（{}）".format(p["label"]), m.get("name") or "")
+            if new_name == m.get("name"):
+                new_name = "{}（{}）".format(m.get("name") or m.get("id"), p["label"])
+            m["name"] = new_name
+            changed.append(m.get("id"))
+
+        try:
+            # route_router.save_models 内部先备份带时间戳、再原子写回，这里不重复备份
+            bak = rr.save_models(new_models)
+            self.models = new_models
+            # 写盘后逐条记明细：模型 / 旧组→新组 / key尾号 / 备份路径（排障最关键）
+            for mid in changed:
+                p = self.pending.get(mid)
+                if p:
+                    self.log("PUSH {} : {} → {} | key {}→{} | url {}".format(
+                        mid, p.get("from_group") or p.get("from_label"),
+                        p.get("group") or p.get("label"),
+                        mask(p.get("from_key")), mask(p.get("key")), p.get("url")),
+                        "PUSH")
+            self.log("PUSH 备份文件：{}".format(bak), "PUSH")
+            self.pending.clear()
+            self._render_prices()  # 倍率变了，价格表单价跟着重算
+            self._render_models()
+            self._render_pending()
+            self.feedback("已推送 {} 个模型到 models.json（备份 {}）".format(
+                len(changed), bak), "ok")
+        except Exception as exc:
+            self.feedback("推送失败：{}".format(exc), "err")
+            self.log(traceback.format_exc(limit=2), "ERROR")
+
+    def reload_models(self):
+        self.models = load_json(MODELS, [])
+        self.pending.clear()
+        self._render_models()
+        self._render_pending()
+        self.feedback("已从 models.json 重新载入（放弃未推送的变更）", "warn")
+
+    # ------------------------------------------------------------ 后台线程
+    def _run_bg(self, fn, done, err_prefix):
+        def worker():
+            try:
+                result = fn()
+                self.root.after(0, lambda: done(result))
+            except Exception as exc:
+                msg = "{}：{}".format(err_prefix, exc)
+                write_log(msg)
+                self.msgq.put(("log", "[{}] {}".format(datetime.now().strftime("%H:%M:%S"), msg)))
+                self.msgq.put(("status", "出错"))
+        threading.Thread(target=worker, daemon=True).start()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Model Route Console（GUI，无弹窗）")
+    ap.add_argument("--no-auto", action="store_true", help="启动后不自动检测")
+    args = ap.parse_args()
+    root = tk.Tk()
+    App(root, auto=not args.no_auto)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

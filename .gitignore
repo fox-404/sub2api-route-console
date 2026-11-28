@@ -1,0 +1,31 @@
+# 真实凭据与运行时数据（绝不上传）
+private/
+*.bak
+*.bak.*
+*.bak-*
+
+# 真实配置文件（只保留 *.example.json）
+accounts.json
+route_config.json
+state.json
+channel_state.json
+route_state.json
+live_test_results.json
+
+# 使用记录 / 大体积数据
+_usage_all.json
+_plaza_full.json
+model_prices.json
+ability_*.json
+arena_scores.json
+objective_scores.json
+data_sources.json
+
+# 日志 / 报告
+*.log
+channel-report*.md
+channel-groups-fees.*
+
+# Python
+__pycache__/
+*.pyc
