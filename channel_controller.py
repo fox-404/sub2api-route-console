@@ -1256,7 +1256,7 @@ class App:
         rows = ucost.aggregate(items)
         if not rows:
             self.uc_tv.insert("", "end", values=(
-                "无 /usage 数据：点顶栏『刷新检测』抓取", "-", "-", "-", "-", "-", "-"))
+                "无 /usage 数据：运行 python model_cost_check.py 抓取", "-", "-", "-", "-", "-", "-"))
             self.usage_cmp_var.set("")
             return
         # 找出最低价，给最便宜的模型标绿、最贵标红

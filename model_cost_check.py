@@ -21,9 +21,10 @@ if BASE not in sys.path:
     sys.path.insert(0, BASE)
 import channel_check as cc
 import model_price as mp
+import paths
 
-USAGE = os.path.join(BASE, "_usage_all.json")
-PLAZA = os.path.join(BASE, "_plaza_full.json")
+USAGE = paths.cfg_path("_usage_all.json")
+PLAZA = paths.cfg_path("_plaza_full.json")
 
 
 def fetch_usage(days=None, max_pages=25):

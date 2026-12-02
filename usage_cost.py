@@ -11,9 +11,15 @@
 import collections
 import json
 import os
+import sys
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-USAGE = os.path.join(BASE, "_usage_all.json")
+if BASE not in sys.path:
+    sys.path.insert(0, BASE)
+import paths
+
+USAGE = paths.cfg_path("_usage_all.json")
+PLAZA = paths.cfg_path("_plaza_full.json")
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens")
 
 
@@ -86,7 +92,7 @@ def token_struct(items, model, exclude_promo=True, promo_below=0.011):
 def price_at(model, group):
     """从 _plaza_full.json 取 (模型, 分组) 的当前单价。"""
     try:
-        with open(os.path.join(BASE, "_plaza_full.json"), encoding="utf-8") as f:
+        with open(PLAZA, encoding="utf-8") as f:
             rows = json.load(f)
     except (OSError, ValueError):
         return None
