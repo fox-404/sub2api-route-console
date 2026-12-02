@@ -682,10 +682,22 @@ class App:
         def job():
             accounts = load_json(cc.ACCOUNTS, {})
             cc.SITE_URL = {k: accounts[k]["base_url"] for k in ("checkin", "lottery") if k in accounts}
-            data = cc.check_all()
-            return data
+            try:
+                return ("ok", cc.check_all())
+            except Exception as exc:
+                err = str(exc)
+                if "auth/login" in err or "登录失败" in err or "401" in err or "403" in err:
+                    return ("login_error", {"error": err, "accounts": accounts})
+                raise
 
-        def done(data):
+        def done(result):
+            kind, payload = result
+            if kind == "login_error":
+                self.status_var.set("登录失败")
+                self.feedback("站点登录失败：请在弹窗中修改网站/邮箱/密码后重试", "err")
+                self._show_login_editor(payload["error"], payload.get("accounts") or {})
+                return
+            data = payload
             sev = data.get("severity")
             color = {"OK": "#1a7a37", "WARNING": "#b9770e", "CRITICAL": "#c0392b"}.get(sev, "#555")
             self.status_var.set("总体 {}".format(sev))
@@ -695,6 +707,103 @@ class App:
                           "ok" if sev == "OK" else "warn")
 
         self._run_bg(job, done, "渠道检测失败")
+
+    def _show_login_editor(self, error, accounts):
+        """登录失败时在界面内修改站点地址/邮箱/密码；保存后备份配置并重试检测。"""
+        failed_keys = []
+        for key in ("checkin", "lottery"):
+            cfg = accounts.get(key) or {}
+            base = str(cfg.get("base_url") or "")
+            if base and base in str(error):
+                failed_keys.append(key)
+        if not failed_keys:
+            failed_keys = [k for k in ("checkin", "lottery") if isinstance(accounts.get(k), dict)]
+        if not failed_keys:
+            self.feedback("accounts.json 中没有可用站点配置，无法弹出修改窗口", "err")
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("登录失败 - 修改站点配置")
+        win.transient(self.root)
+        win.resizable(False, False)
+        win.grab_set()
+
+        head = "站点登录失败，请核对网站地址和账号密码：\n" + str(error)[:240]
+        ttk.Label(win, text=head, foreground="#c0392b", wraplength=600,
+                  justify="left").pack(fill="x", padx=14, pady=(12, 6))
+
+        entries = {}
+        for key in failed_keys:
+            cfg = accounts.get(key) or {}
+            name = cfg.get("name") or ("签到站" if key == "checkin" else "抽奖站")
+            box = ttk.LabelFrame(win, text=name)
+            box.pack(fill="x", padx=14, pady=6)
+
+            row = ttk.Frame(box)
+            row.pack(fill="x", padx=8, pady=4)
+            ttk.Label(row, text="网站地址", width=10).pack(side="left")
+            ent = ttk.Entry(row)
+            ent.insert(0, cfg.get("base_url") or "")
+            ent.pack(side="left", fill="x", expand=True)
+            entries[(key, "base_url")] = ent
+
+            row = ttk.Frame(box)
+            row.pack(fill="x", padx=8, pady=4)
+            ttk.Label(row, text="邮箱", width=10).pack(side="left")
+            ent = ttk.Entry(row)
+            ent.insert(0, cfg.get("email") or "")
+            ent.pack(side="left", fill="x", expand=True)
+            entries[(key, "email")] = ent
+
+            row = ttk.Frame(box)
+            row.pack(fill="x", padx=8, pady=4)
+            ttk.Label(row, text="密码", width=10).pack(side="left")
+            pwd = ttk.Entry(row, show="*")
+            pwd.insert(0, cfg.get("password") or "")
+            pwd.pack(side="left", fill="x", expand=True)
+            ttk.Button(row, text="显示/隐藏", width=10,
+                       command=lambda p=pwd: p.configure(show="" if p.cget("show") == "*" else "*")
+                       ).pack(side="left", padx=6)
+            entries[(key, "password")] = pwd
+
+        def save():
+            doc = load_json(cc.ACCOUNTS, {})
+            for key in failed_keys:
+                base = entries[(key, "base_url")].get().strip().rstrip("/")
+                email = entries[(key, "email")].get().strip()
+                password = entries[(key, "password")].get()
+                if not base or not email or not password:
+                    self.feedback("网站地址、邮箱、密码都不能为空", "err")
+                    return
+                slot = doc.setdefault(key, {})
+                slot["base_url"] = base
+                slot["email"] = email
+                slot["password"] = password
+            backup = cc.ACCOUNTS + ".bak." + datetime.now().strftime("%Y%m%d_%H%M%S")
+            try:
+                shutil.copy2(cc.ACCOUNTS, backup)
+                atomic_json(cc.ACCOUNTS, doc)
+            except OSError as exc:
+                self.feedback("保存站点配置失败：{}".format(exc), "err")
+                return
+            self.feedback("站点配置已保存（备份 {}），正在重新检测".format(os.path.basename(backup)), "ok")
+            win.destroy()
+            self.refresh_channels()
+
+        def cancel():
+            self.feedback("已取消修改站点配置", "warn")
+            win.destroy()
+
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=14, pady=(6, 14))
+        ttk.Button(bar, text="保存并重试", command=save).pack(side="right", padx=6)
+        ttk.Button(bar, text="取消", command=cancel).pack(side="right")
+
+        win.update_idletasks()
+        w, h = win.winfo_width(), win.winfo_height()
+        x = self.root.winfo_x() + max(0, (self.root.winfo_width() - w) // 2)
+        y = self.root.winfo_y() + max(0, (self.root.winfo_height() - h) // 2)
+        win.geometry("+{}+{}".format(x, y))
 
     def _render_channels(self):
         self.ch.delete(*self.ch.get_children())
