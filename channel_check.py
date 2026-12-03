@@ -206,9 +206,13 @@ def v2_check(base, token, short, long, timeout):
         "through": sh["through"],
         # 全量成功率矩阵（含正常项），供路由模块读取；成功率 0-1
         "rate_matrix": [
-            {"group_name": r.get("group_name"), "group_id": r.get("group_id"),
-             "platform": r.get("platform"), "model": r.get("model"),
-             "success": r.get("success"), "health": r.get("health")}
+            dict({"group_name": r.get("group_name"), "group_id": r.get("group_id"),
+                  "platform": r.get("platform"), "model": r.get("model"),
+                  "success": r.get("success"), "health": r.get("health")},
+                 # v2 无 timeline；health=degraded 即当前降级，仅作提醒字段
+                 {"degraded_now": r.get("health") == "degraded",
+                  "degraded_n": 0, "degraded_last": None,
+                  "degraded": r.get("health") == "degraded"})
             for r in s_rows
         ],
     }
@@ -236,18 +240,33 @@ def v1_check(base, token, timeout):
         tl = items[0].get("timeline") or []
         if tl:
             through = tl[0].get("checked_at")
+    def degrade_of(it):
+        """降级提醒（对齐站点 /monitor 页）：当前 primary_status=degraded，或 timeline 近 24h 出现 degraded。
+        只作提醒字段，不进 anomalies / severity，避免误报。"""
+        tl = it.get("timeline") or []
+        hits = [x.get("checked_at") for x in tl if x.get("status") == "degraded"]
+        return {
+            "degraded_now": it.get("primary_status") == "degraded",
+            "degraded_n": len(hits),
+            "degraded_last": hits[0] if hits else None,
+            "degraded": it.get("primary_status") == "degraded" or bool(hits),
+        }
+
+    rate_matrix = []
+    for it in items:
+        row = {"group_name": it.get("name"), "group_id": None,
+               "platform": it.get("provider"), "model": it.get("primary_model"),
+               "success": (it.get("availability_7d") / 100.0) if it.get("availability_7d") is not None else None,
+               "health": "healthy" if (it.get("availability_7d") or 0) >= 95 and it.get("primary_status") not in ("error", "failed", "down") else "warning"}
+        row.update(degrade_of(it))
+        rate_matrix.append(row)
+
     return {
         "summary": [], "anomalies": anomalies,
         "monitored_groups": [(it.get("name"), None, it.get("provider")) for it in items],
         "total_monitors": len(items), "severity": severity, "through": through,
         # 全量成功率矩阵（含正常项），供路由模块读取； avail 0-100 归一到 0-1
-        "rate_matrix": [
-            {"group_name": it.get("name"), "group_id": None,
-             "platform": it.get("provider"), "model": it.get("primary_model"),
-             "success": (it.get("availability_7d") / 100.0) if it.get("availability_7d") is not None else None,
-             "health": "healthy" if (it.get("availability_7d") or 0) >= 95 and it.get("primary_status") not in ("error", "failed", "down") else "warning"}
-            for it in items
-        ],
+        "rate_matrix": rate_matrix,
     }
 
 

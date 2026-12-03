@@ -268,21 +268,23 @@ class App:
         tab1.columnconfigure(1, weight=1)
         tab1.rowconfigure(0, weight=1)
 
-        lf = ttk.LabelFrame(tab1, text="渠道状态 · 已匹配我的密钥分组", padding=6)
-        lf.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
-        cols = ("site", "mygroup", "platform", "model", "success", "health")
-        self.ch = ttk.Treeview(lf, columns=cols, show="headings")
-        for c, t, w in zip(cols, ("站点", "我的分组", "平台", "模型", "成功率", "健康"),
-                           (70, 175, 80, 190, 75, 65)):
+        self.ch_lf = ttk.LabelFrame(tab1, text="渠道状态 · 已匹配我的密钥分组", padding=6)
+        self.ch_lf.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        cols = ("site", "mygroup", "platform", "model", "success", "health", "degrade")
+        self.ch = ttk.Treeview(self.ch_lf, columns=cols, show="headings")
+        for c, t, w in zip(cols, ("站点", "我的分组", "平台", "模型", "成功率", "健康", "降级提醒"),
+                           (66, 150, 74, 150, 66, 52, 105)):
             self.ch.heading(c, text=t)
             self.ch.column(c, width=w, anchor="w")
         self.ch.pack(fill="both", expand=True, side="left")
-        sb1 = ttk.Scrollbar(lf, orient="vertical", command=self.ch.yview)
+        sb1 = ttk.Scrollbar(self.ch_lf, orient="vertical", command=self.ch.yview)
         sb1.pack(side="right", fill="y")
         self.ch.configure(yscrollcommand=sb1.set)
         self.ch.tag_configure("bad", foreground="#c0392b")
         self.ch.tag_configure("warn", foreground="#b9770e")
         self.ch.tag_configure("mine", foreground="#1a7a37")
+        self.ch.tag_configure("degr_now", foreground="#c0392b")
+        self.ch.tag_configure("degr_recent", foreground="#b9770e")
 
         pf = ttk.LabelFrame(tab1, text="每千 token 单价（模型广场官方价 × 你的分组倍率）", padding=6)
         pf.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
@@ -807,8 +809,12 @@ class App:
 
     def _render_channels(self):
         self.ch.delete(*self.ch.get_children())
+        if hasattr(self, "ch_lf"):
+            self.ch_lf.configure(text="渠道状态 · 已匹配我的密钥分组")
         if not self.data:
             return
+        degr_mine = 0
+        degr_all = 0
         for key, result in (self.data.get("sites") or {}).items():
             sname = self.site_by_key.get(key, {}).get("name", key)
             groups = result.get("groups") or []
@@ -821,9 +827,24 @@ class App:
                     tag = "bad"
                 elif health in ("warning", "degraded"):
                     tag = "warn"
+
+                # 降级提醒：对齐站点 /monitor —— 当前 degraded 或近 24h timeline 出现过 degraded
+                degr_now = bool(row.get("degraded_now"))
+                degr_n = int(row.get("degraded_n") or 0)
+                if degr_now or degr_n:
+                    degr_all += 1
+                    if g:
+                        degr_mine += 1
+                    degr_text = "当前降级" if degr_now else "近24h {} 次".format(degr_n)
+                    # 追加 tag 覆盖行色（后一个 tag 生效）
+                    tag = "degr_now" if degr_now else "degr_recent"
+                else:
+                    degr_text = "-"
                 self.ch.insert("", "end", values=(
                     sname, mygroup, row.get("platform") or "-", row.get("model") or "-",
-                    cc.pct(row.get("success")), cc.health_label(health)), tags=(tag,))
+                    cc.pct(row.get("success")), cc.health_label(health), degr_text), tags=(tag,))
+        if hasattr(self, "ch_lf"):
+            self.ch_lf.configure(text="渠道状态 · 已匹配我的密钥分组 · 降级提醒 我的 {} / 全部 {}".format(degr_mine, degr_all))
 
     # ------------------------------------------------------------ 模型表
     def _render_models(self):
