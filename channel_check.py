@@ -502,8 +502,109 @@ def render_site(site, groups, result):
     return "\n".join(lines)
 
 
+RATE_HISTORY = paths.cfg_path("rate_history.json")
+MODEL_PRICE_CACHE = paths.cfg_path("model_prices.json")
+
+
+def _safe_float(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def load_rate_history():
+    """读组倍率历史快照（private/，不上传）。"""
+    try:
+        with open(RATE_HISTORY, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_rate_history(doc):
+    tmp = RATE_HISTORY + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, RATE_HISTORY)
+
+
+def seed_rate_history():
+    """首次运行：用已有 model_prices.json 里的组倍率当基线，这样第一次就能报出真实变动。"""
+    try:
+        with open(MODEL_PRICE_CACHE, encoding="utf-8") as f:
+            snap = json.load(f)
+    except (OSError, ValueError):
+        snap = {}
+    groups = {}
+    for site_key, rows in (snap.get("groups") or {}).items():
+        for r in rows:
+            gid, rate = r.get("id"), _safe_float(r.get("rate_multiplier"))
+            if gid is None or rate is None:
+                continue
+            groups["{}:{}".format(site_key, gid)] = {
+                "site": site_key, "id": gid, "name": r.get("name"),
+                "platform": r.get("platform"), "rate": rate, "min_rate": rate,
+                "seen_at": snap.get("fetched_at"),
+            }
+    doc = {"updated_at": snap.get("fetched_at"),
+           "seeded_from": "model_prices.json", "groups": groups}
+    save_rate_history(doc)
+    return doc
+
+
+def diff_group_rates(site_key, groups, hist):
+    """对比本次 /keys 的组倍率与历史快照，写回变动到 hist（不写盘）。
+
+    只标记倍率变化，不动 severity / anomalies —— 站点调价不是故障，避免误报。
+    """
+    prev = hist.setdefault("groups", {})
+    changes = []
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for g in groups:
+        gid, rate = g.get("id"), g.get("rate")
+        if gid is None:
+            continue
+        new = _safe_float(rate)
+        if new is None:
+            continue
+        key = "{}:{}".format(site_key, gid)
+        old_rec = prev.get(key) or {}
+        old = _safe_float(old_rec.get("rate"))
+        plat = g.get("platform")
+        vals = [_safe_float(x.get("rate")) for x in groups if x.get("platform") == plat]
+        vals = [v for v in vals if v is not None]
+        plat_min = min(vals) if vals else None
+        if old is not None and abs(new - old) > 1e-9:
+            delta = new - old
+            hist_min = _safe_float(old_rec.get("min_rate"))
+            to_lowest = delta < 0 and (
+                (plat_min is not None and abs(new - plat_min) < 1e-9)
+                or (hist_min is not None and new < hist_min)
+            )
+            changes.append({
+                "site": site_key, "id": gid, "group": g.get("name"), "platform": plat,
+                "old": old, "new": new, "delta": delta,
+                "pct": (delta / old * 100) if old else 0,
+                "direction": "down" if delta < 0 else "up",
+                "to_lowest": bool(to_lowest), "at": now,
+            })
+        hist_min = _safe_float(old_rec.get("min_rate"))
+        old_rec.update({
+            "site": site_key, "id": gid, "name": g.get("name"), "platform": plat,
+            "rate": new, "min_rate": min(hist_min, new) if hist_min is not None else new,
+            "seen_at": now,
+        })
+        prev[key] = old_rec
+    hist["updated_at"] = now
+    return changes
+
+
 def check_all(short="90m", long="7d", timeout=30, only=None):
     accounts = load_accounts()
+    hist = load_rate_history()
+    if not hist.get("groups"):
+        hist = seed_rate_history()
     out = {"checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "sites": {}}
     for site in SITES:
         if only and site["key"] != only:
@@ -514,6 +615,7 @@ def check_all(short="90m", long="7d", timeout=30, only=None):
         groups = get_my_key_groups(base, token, timeout)
         result = v2_check(base, token, short, long, timeout) if site["api"] == "v2" else v1_check(base, token, timeout)
         result["groups"] = groups
+        result["rate_changes"] = diff_group_rates(site["key"], groups, hist)
         # 实际调用日志：只对抽奖站抓（用户指定 790053500.com/usage）；失败不影响主监控
         if site["key"] == "lottery":
             try:
@@ -521,6 +623,11 @@ def check_all(short="90m", long="7d", timeout=30, only=None):
             except Exception as exc:
                 result["usage"] = {"_error": str(exc)[:200]}
         out["sites"][site["key"]] = result
+    out["rate_changes"] = [c for r in out["sites"].values() for c in (r.get("rate_changes") or [])]
+    out["rate_changes"].sort(key=lambda c: (not c["to_lowest"], c["pct"]))
+    hist["last_changes"] = out["rate_changes"]
+    hist["last_checked_at"] = out["checked_at"]
+    save_rate_history(hist)
     out["severity"] = "CRITICAL" if any(r["severity"] == "CRITICAL" for r in out["sites"].values()) else (
         "WARNING" if any(r["severity"] == "WARNING" for r in out["sites"].values()) else "OK")
     return out

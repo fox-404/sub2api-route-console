@@ -194,6 +194,7 @@ class App:
         self._build_ui()
         self._render_models()
         self._render_prices()
+        self._render_rate_changes()
         self._render_pending()
         self._render_recommend()
         self._render_usage_cost()
@@ -261,15 +262,32 @@ class App:
         self._notebook = nb
         nb.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
-        # ===== Tab 1：渠道状态（渠道表 + 价格表并排）
+        # ===== Tab 1：渠道状态（顶部倍率变动提醒 + 渠道表 + 价格表并排）
         tab1 = ttk.Frame(nb)
         nb.add(tab1, text="渠道状态")
         tab1.columnconfigure(0, weight=1)
         tab1.columnconfigure(1, weight=1)
-        tab1.rowconfigure(0, weight=1)
+        tab1.rowconfigure(1, weight=1)
+
+        # 顶部：组倍率变动提醒（只标记站点调价，不动 severity）
+        rf = ttk.LabelFrame(tab1, text="组倍率变动提醒 · 站点调价（红=降价/降到最低，绿=涨价）", padding=4)
+        rf.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        rcols = ("site", "group", "old", "new", "change", "flag")
+        self.rate_tv = ttk.Treeview(rf, columns=rcols, show="headings", height=3)
+        for c, t, w in zip(rcols, ("站点", "分组", "原倍率", "现倍率", "变动", "标记"),
+                           (70, 260, 88, 88, 118, 110)):
+            self.rate_tv.heading(c, text=t)
+            self.rate_tv.column(c, width=w, anchor="w")
+        self.rate_tv.pack(fill="x", side="left")
+        rsb = ttk.Scrollbar(rf, orient="vertical", command=self.rate_tv.yview)
+        rsb.pack(side="right", fill="y")
+        self.rate_tv.configure(yscrollcommand=rsb.set)
+        self.rate_tv.tag_configure("rate_low", foreground="#c0392b")
+        self.rate_tv.tag_configure("rate_down", foreground="#b9770e")
+        self.rate_tv.tag_configure("rate_up", foreground="#1a7a37")
 
         self.ch_lf = ttk.LabelFrame(tab1, text="渠道状态 · 已匹配我的密钥分组", padding=6)
-        self.ch_lf.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        self.ch_lf.grid(row=1, column=0, sticky="nsew", padx=(0, 4))
         cols = ("site", "mygroup", "platform", "model", "success", "health", "degrade")
         self.ch = ttk.Treeview(self.ch_lf, columns=cols, show="headings")
         for c, t, w in zip(cols, ("站点", "我的分组", "平台", "模型", "成功率", "健康", "降级提醒"),
@@ -287,7 +305,7 @@ class App:
         self.ch.tag_configure("degr_recent", foreground="#b9770e")
 
         pf = ttk.LabelFrame(tab1, text="每千 token 单价（模型广场官方价 × 你的分组倍率）", padding=6)
-        pf.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        pf.grid(row=1, column=1, sticky="nsew", padx=(4, 0))
         price_cols = ("id", "group", "rate", "in", "out")
         self.price_tv = ttk.Treeview(pf, columns=price_cols, show="headings")
         for c, t, w in zip(price_cols, ("模型 id", "你的分组", "倍率", "输入/1K", "输出/1K"),
@@ -567,6 +585,7 @@ class App:
                 elif kind == "channels":
                     self.data = payload
                     self._render_channels()
+                    self._render_rate_changes(payload.get("rate_changes") or [])
                     self.log("渠道检测完成：总体 {}".format(payload.get("severity")))
                 elif kind == "test":
                     for line in payload:
@@ -845,6 +864,32 @@ class App:
                     cc.pct(row.get("success")), cc.health_label(health), degr_text), tags=(tag,))
         if hasattr(self, "ch_lf"):
             self.ch_lf.configure(text="渠道状态 · 已匹配我的密钥分组 · 降级提醒 我的 {} / 全部 {}".format(degr_mine, degr_all))
+
+    def _render_rate_changes(self, changes=None):
+        """顶部组倍率变动提醒条。changes=None 时从 rate_history 的 last_changes 读（启动即显示上次结果）。"""
+        if not hasattr(self, "rate_tv"):
+            return
+        self.rate_tv.delete(*self.rate_tv.get_children())
+        if changes is None:
+            changes = cc.load_rate_history().get("last_changes") or []
+        if not changes:
+            self.rate_tv.insert("", "end", values=(
+                "—", "暂无变动记录：点『刷新检测』对比站点分组倍率", "-", "-", "-", "-"))
+            return
+        sname = {"checkin": "签到站", "lottery": "抽奖站"}
+        for c in changes:
+            old, new = c.get("old"), c.get("new")
+            pct = c.get("pct") or 0
+            change = "{}→{}  {:+.1f}%".format(old, new, pct)
+            if c.get("to_lowest"):
+                flag, tag = "★降到最低", "rate_low"
+            elif c.get("direction") == "down":
+                flag, tag = "↓降价", "rate_down"
+            else:
+                flag, tag = "↑涨价", "rate_up"
+            self.rate_tv.insert("", "end", values=(
+                sname.get(c.get("site"), c.get("site")), c.get("group") or "-",
+                old, new, change, flag), tags=(tag,))
 
     # ------------------------------------------------------------ 模型表
     def _render_models(self):
