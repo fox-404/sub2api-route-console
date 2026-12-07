@@ -206,13 +206,13 @@ def v2_check(base, token, short, long, timeout):
         "through": sh["through"],
         # 全量成功率矩阵（含正常项），供路由模块读取；成功率 0-1
         "rate_matrix": [
-            dict({"group_name": r.get("group_name"), "group_id": r.get("group_id"),
-                  "platform": r.get("platform"), "model": r.get("model"),
-                  "success": r.get("success"), "health": r.get("health")},
-                 # v2 无 timeline；health=degraded 即当前降级，仅作提醒字段
-                 {"degraded_now": r.get("health") == "degraded",
-                  "degraded_n": 0, "degraded_last": None,
-                  "degraded": r.get("health") == "degraded"})
+            {"group_name": r.get("group_name"), "group_id": r.get("group_id"),
+             "platform": r.get("platform"), "model": r.get("model"),
+             "success": r.get("success"), "health": r.get("health"),
+             # v2 无 timeline；health=degraded 即当前降级，仅作提醒字段
+             "degraded_now": r.get("health") == "degraded",
+             "degraded_n": 0, "degraded_last": None,
+             "degraded": r.get("health") == "degraded"}
             for r in s_rows
         ],
     }
