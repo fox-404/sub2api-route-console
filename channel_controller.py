@@ -47,6 +47,7 @@ import route_router as rr
 import model_price as mp
 import model_recommend as mrec
 import usage_cost as ucost
+import model_cost_check as mcc
 
 MODELS = paths.models_path()
 CFG = paths.cfg_path("route_config.json")
@@ -502,6 +503,7 @@ class App:
         ttk.Combobox(bar6, textvariable=self.usage_days_var, state="readonly", width=8,
                      values=("全部", "近1天", "近7天", "近30天")).pack(side="left", padx=4)
         ttk.Button(bar6, text="重算", command=self._render_usage_cost).pack(side="left", padx=6)
+        ttk.Button(bar6, text="抓取 /usage", command=self._fetch_usage).pack(side="left", padx=6)
         self.usage_cmp_var = tk.StringVar(value="")
         ttk.Label(bar6, textvariable=self.usage_cmp_var, foreground="#8e44ad").pack(side="left", padx=14)
 
@@ -587,6 +589,10 @@ class App:
                     self._render_channels()
                     self._render_rate_changes(payload.get("rate_changes") or [])
                     self.log("渠道检测完成：总体 {}".format(payload.get("severity")))
+                elif kind == "usage":
+                    self._render_usage_cost()
+                    self.feedback("/usage 已自动抓取 {} 条，实际计费比价已刷新".format(
+                        payload.get("count", 0)), "ok")
                 elif kind == "test":
                     for line in payload:
                         self.logtxt.insert("end", line + "\n")
@@ -704,7 +710,10 @@ class App:
             accounts = load_json(cc.ACCOUNTS, {})
             cc.SITE_URL = {k: accounts[k]["base_url"] for k in ("checkin", "lottery") if k in accounts}
             try:
-                return ("ok", cc.check_all())
+                data = cc.check_all()
+                # /usage 明细缓存过期时自动抓取，供「实际计费比价」页使用；失败不影响渠道检测
+                data["_usage_fetch"] = self.auto_fetch_usage_if_stale()
+                return ("ok", data)
             except Exception as exc:
                 err = str(exc)
                 if "auth/login" in err or "登录失败" in err or "401" in err or "403" in err:
@@ -724,8 +733,15 @@ class App:
             self.status_var.set("总体 {}".format(sev))
             self.status_lbl.configure(foreground=color)
             self.msgq.put(("channels", data))
-            self.feedback("检测完成：总体 {}（渠道表已刷新）".format(sev),
-                          "ok" if sev == "OK" else "warn")
+            uf = data.get("_usage_fetch") or {}
+            if uf.get("status") == "ok":
+                self.msgq.put(("usage", uf))
+            elif uf.get("status") == "error":
+                self.msgq.put(("log", "[{}] /usage 自动抓取失败：{}".format(
+                    datetime.now().strftime("%H:%M:%S"), uf.get("error"))))
+            self.feedback("检测完成：总体 {}（渠道表已刷新{}）".format(
+                sev, "，/usage 已更新" if uf.get("status") == "ok" else ""),
+                "ok" if sev == "OK" else "warn")
 
         self._run_bg(job, done, "渠道检测失败")
 
@@ -1300,6 +1316,33 @@ class App:
                 break
         self.feedback("已选中 {}：选目标档位 → 暂存 → 推送".format(mid), "ok")
 
+    def auto_fetch_usage_if_stale(self):
+        """缓存里最新记录不是今天的，就抓全量 /usage 明细落盘（后台调用）。"""
+        try:
+            items = ucost.load()
+            dates = [str(i.get("created_at") or "")[:10] for i in items if i.get("created_at")]
+            latest = max(dates) if dates else ""
+            today = datetime.now().strftime("%Y-%m-%d")
+            if latest and latest >= today:
+                return {"status": "skip", "count": len(items), "latest": latest}
+            fetched = mcc.fetch_usage()
+            return {"status": "ok", "count": len(fetched), "latest": today}
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)[:200]}
+
+    def _fetch_usage(self):
+        """手动强制抓取 /usage 明细，不依赖刷新检测。"""
+        self.feedback("抓取 /usage 明细中…")
+
+        def job():
+            fetched = mcc.fetch_usage()
+            return {"status": "ok", "count": len(fetched)}
+
+        def done(res):
+            self.msgq.put(("usage", res))
+
+        self._run_bg(job, done, "/usage 抓取失败")
+
     def _render_usage_cost(self):
         """Tab6：从 /usage 聚合"你实际付的单价"，并与 GPT/DS 比价。"""
         if not hasattr(self, "uc_tv"):
@@ -1322,7 +1365,7 @@ class App:
         rows = ucost.aggregate(items)
         if not rows:
             self.uc_tv.insert("", "end", values=(
-                "无 /usage 数据：运行 python model_cost_check.py 抓取", "-", "-", "-", "-", "-", "-"))
+                "该范围无 /usage 记录：可切『全部』或点『抓取 /usage』", "-", "-", "-", "-", "-", "-"))
             self.usage_cmp_var.set("")
             return
         # 找出最低价，给最便宜的模型标绿、最贵标红
