@@ -271,7 +271,8 @@ class App:
         tab1.rowconfigure(1, weight=1)
 
         # 顶部：组倍率变动提醒（只标记站点调价，不动 severity）
-        rf = ttk.LabelFrame(tab1, text="组倍率变动提醒 · 站点调价（红=降价/降到最低，绿=涨价）", padding=4)
+        self.rate_lf = ttk.LabelFrame(tab1, text="组倍率变动提醒 · 站点调价（红=降价/降到最低，绿=涨价）", padding=4)
+        rf = self.rate_lf
         rf.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         rcols = ("site", "group", "old", "new", "change", "flag")
         self.rate_tv = ttk.Treeview(rf, columns=rcols, show="headings", height=3)
@@ -733,6 +734,12 @@ class App:
             self.status_var.set("总体 {}".format(sev))
             self.status_lbl.configure(foreground=color)
             self.msgq.put(("channels", data))
+            synced = data.get("ladder_synced") or []
+            if synced:
+                self._reload_cfg_after_sync(synced)
+            if data.get("ladder_sync_error"):
+                self.msgq.put(("log", "[{}] 切换档位倍率同步失败：{}".format(
+                    datetime.now().strftime("%H:%M:%S"), data["ladder_sync_error"])))
             uf = data.get("_usage_fetch") or {}
             if uf.get("status") == "ok":
                 self.msgq.put(("usage", uf))
@@ -881,10 +888,43 @@ class App:
         if hasattr(self, "ch_lf"):
             self.ch_lf.configure(text="渠道状态 · 已匹配我的密钥分组 · 降级提醒 我的 {} / 全部 {}".format(degr_mine, degr_all))
 
+    def _reload_cfg_after_sync(self, synced):
+        """站点调价已写回 route_config.json：重载配置并重绘切换/价格/推荐页。"""
+        self.cfg = load_json(CFG, {})
+        self.platforms = list((self.cfg.get("platforms") or {}).keys())
+        if hasattr(self, "plat_cb"):
+            self.plat_cb.configure(values=self.platforms)
+            if self.platforms and self.plat_var.get() not in self.platforms:
+                self.plat_var.set(self.platforms[0])
+                self.plat_cb.current(0)
+        self._rebuild_price_rows()
+        self._refresh_tiers()
+        self._render_models()
+        self._render_prices()
+        self._render_recommend()
+        if hasattr(self, "rate_lf"):
+            self.rate_lf.configure(text="组倍率变动提醒 · 站点调价（红=降价/降到最低，绿=涨价）"
+                                        + ("  |  已同步 {} 个档位到切换页".format(len(synced)) if synced else ""))
+        names = "、".join("{} ×{}→×{}".format(s["group"], s["old"], s["new"]) for s in synced[:4])
+        self.log("切换档位已按站点实时倍率同步 {} 项：{}{}".format(
+            len(synced), names, "…" if len(synced) > 4 else ""))
+        self.feedback("站点调价已同步到切换档位（{} 项），价格/差价已重算".format(len(synced)), "ok")
+
+    def _last_ladder_sync(self):
+        """读取最近一次「站点倍率→切换档位」同步清单。"""
+        try:
+            return cc.load_rate_history().get("last_ladder_sync") or []
+        except Exception:
+            return []
+
     def _render_rate_changes(self, changes=None):
         """顶部组倍率变动提醒条。changes=None 时从 rate_history 的 last_changes 读（启动即显示上次结果）。"""
         if not hasattr(self, "rate_tv"):
             return
+        if hasattr(self, "rate_lf"):
+            sync_n = len(self._last_ladder_sync())
+            self.rate_lf.configure(text="组倍率变动提醒 · 站点调价（红=降价/降到最低，绿=涨价）"
+                                        + ("  |  已同步 {} 个档位到切换页".format(sync_n) if sync_n else ""))
         self.rate_tv.delete(*self.rate_tv.get_children())
         if changes is None:
             changes = cc.load_rate_history().get("last_changes") or []

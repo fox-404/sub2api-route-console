@@ -504,6 +504,7 @@ def render_site(site, groups, result):
 
 RATE_HISTORY = paths.cfg_path("rate_history.json")
 MODEL_PRICE_CACHE = paths.cfg_path("model_prices.json")
+ROUTE_CONFIG = paths.cfg_path("route_config.json")
 
 
 def _safe_float(x):
@@ -600,6 +601,65 @@ def diff_group_rates(site_key, groups, hist):
     return changes
 
 
+def sync_ladder_rates(hist):
+    """把站点实时倍率同步回 route_config.json 的切换档位。
+
+    匹配规则：分组名(去首尾空白) + 平台 完全一致才认；同名多站取 seen_at 最新的一条。
+    只更新档位的 rate 与 label 末尾的倍率数字；key/url/pinned/locked 一概不动。
+    写前备份 route_config.json.bak.<时间戳>，原子替换，返回变更清单。
+    """
+    by_name = {}
+    for rec in (hist.get("groups") or {}).values():
+        name = str(rec.get("name") or "").strip()
+        plat = rec.get("platform")
+        rate = _safe_float(rec.get("rate"))
+        if not name or not plat or rate is None:
+            continue
+        k = (plat, name)
+        prev = by_name.get(k)
+        if prev is None or str(rec.get("seen_at") or "") > str(prev.get("seen_at") or ""):
+            by_name[k] = rec
+
+    try:
+        with open(ROUTE_CONFIG, encoding="utf-8") as f:
+            raw = f.read()
+        cfg = json.loads(raw)
+    except (OSError, ValueError):
+        return []
+
+    synced = []
+    import re
+    for plat, ladder in (cfg.get("platforms") or {}).items():
+        if not isinstance(ladder, list):
+            continue
+        for tier in ladder:
+            name = str(tier.get("group") or "").strip()
+            rec = by_name.get((plat, name))
+            if not rec:
+                continue
+            new = _safe_float(rec.get("rate"))
+            old = _safe_float(tier.get("rate"))
+            if new is None or old is None or abs(new - old) < 1e-9:
+                continue
+            tier["rate"] = new
+            label = tier.get("label")
+            if isinstance(label, str):
+                tier["label"] = re.sub(r"[\d.]+x\s*$", "{}x".format(new), label)
+            synced.append({"platform": plat, "group": name,
+                           "old": old, "new": new, "label": tier.get("label")})
+    if not synced:
+        return []
+
+    backup = "{}.bak.{}".format(ROUTE_CONFIG, datetime.now().strftime("%Y%m%d_%H%M%S"))
+    with open(backup, "w", encoding="utf-8") as f:
+        f.write(raw)
+    tmp = ROUTE_CONFIG + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, ROUTE_CONFIG)
+    return synced
+
+
 def check_all(short="90m", long="7d", timeout=30, only=None):
     accounts = load_accounts()
     hist = load_rate_history()
@@ -628,6 +688,14 @@ def check_all(short="90m", long="7d", timeout=30, only=None):
     hist["last_changes"] = out["rate_changes"]
     hist["last_checked_at"] = out["checked_at"]
     save_rate_history(hist)
+    # 站点当前倍率同步回切换档位（只改能精确匹配的组；失败不影响检测结果）
+    try:
+        out["ladder_synced"] = sync_ladder_rates(hist)
+        hist["last_ladder_sync"] = out["ladder_synced"]
+        save_rate_history(hist)
+    except Exception as exc:
+        out["ladder_synced"] = []
+        out["ladder_sync_error"] = str(exc)[:200]
     out["severity"] = "CRITICAL" if any(r["severity"] == "CRITICAL" for r in out["sites"].values()) else (
         "WARNING" if any(r["severity"] == "WARNING" for r in out["sites"].values()) else "OK")
     return out
