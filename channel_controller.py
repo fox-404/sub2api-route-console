@@ -290,14 +290,36 @@ class App:
 
         self.ch_lf = ttk.LabelFrame(tab1, text="渠道状态 · 已匹配我的密钥分组", padding=6)
         self.ch_lf.grid(row=1, column=0, sticky="nsew", padx=(0, 4))
+
+        # 渠道筛选栏：按渠道下拉 / 关键词搜索 / 只看降级
+        fbar = ttk.Frame(self.ch_lf)
+        fbar.pack(fill="x", side="top", pady=(0, 4))
+        ttk.Label(fbar, text="渠道：").pack(side="left")
+        self.ch_filter_var = tk.StringVar(value="全部")
+        self.ch_filter_cb = ttk.Combobox(fbar, textvariable=self.ch_filter_var,
+                                         values=("全部", "只看我的"), state="readonly", width=17)
+        self.ch_filter_cb.pack(side="left", padx=(0, 5))
+        self.ch_filter_cb.bind("<<ComboboxSelected>>", lambda e: self._render_channels())
+        ttk.Label(fbar, text="搜索：").pack(side="left")
+        self.ch_search_var = tk.StringVar()
+        chent = ttk.Entry(fbar, textvariable=self.ch_search_var, width=11)
+        chent.pack(side="left", padx=(0, 5))
+        chent.bind("<KeyRelease>", lambda e: self._render_channels())
+        self.ch_only_degr_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(fbar, text="只看降级", variable=self.ch_only_degr_var,
+                        command=self._render_channels).pack(side="left", padx=(0, 5))
+        ttk.Button(fbar, text="清除", command=self._clear_channel_filter).pack(side="left")
+
+        chbody = ttk.Frame(self.ch_lf)
+        chbody.pack(fill="both", expand=True)
         cols = ("site", "mygroup", "platform", "model", "success", "health", "degrade")
-        self.ch = ttk.Treeview(self.ch_lf, columns=cols, show="headings")
+        self.ch = ttk.Treeview(chbody, columns=cols, show="headings")
         for c, t, w in zip(cols, ("站点", "我的分组", "平台", "模型", "成功率", "健康", "降级提醒"),
                            (66, 150, 74, 150, 66, 52, 105)):
             self.ch.heading(c, text=t)
             self.ch.column(c, width=w, anchor="w")
         self.ch.pack(fill="both", expand=True, side="left")
-        sb1 = ttk.Scrollbar(self.ch_lf, orient="vertical", command=self.ch.yview)
+        sb1 = ttk.Scrollbar(chbody, orient="vertical", command=self.ch.yview)
         sb1.pack(side="right", fill="y")
         self.ch.configure(yscrollcommand=sb1.set)
         self.ch.tag_configure("bad", foreground="#c0392b")
@@ -882,18 +904,20 @@ class App:
 
     def _render_channels(self):
         self.ch.delete(*self.ch.get_children())
-        if hasattr(self, "ch_lf"):
-            self.ch_lf.configure(text="渠道状态 · 已匹配我的密钥分组")
         if not self.data:
+            if hasattr(self, "ch_lf"):
+                self.ch_lf.configure(text="渠道状态 · 已匹配我的密钥分组")
             return
         degr_mine = 0
         degr_all = 0
+        rows = []
         for key, result in (self.data.get("sites") or {}).items():
             sname = self.site_by_key.get(key, {}).get("name", key)
             groups = result.get("groups") or []
             for row in result.get("rate_matrix") or []:
                 g = cc.match_group(row.get("group_name") or "", groups, row.get("group_id"))
                 mygroup = g["name"] if g else "-"
+                label = mygroup if g else (row.get("group_name") or "-")
                 health = row.get("health") or "-"
                 tag = "mine" if g else ""
                 if health in ("critical", "error"):
@@ -913,11 +937,48 @@ class App:
                     tag = "degr_now" if degr_now else "degr_recent"
                 else:
                     degr_text = "-"
-                self.ch.insert("", "end", values=(
+                values = (
                     sname, mygroup, row.get("platform") or "-", row.get("model") or "-",
-                    cc.pct(row.get("success")), cc.health_label(health), degr_text), tags=(tag,))
+                    cc.pct(row.get("success")), cc.health_label(health), degr_text)
+                blob = " ".join(str(x) for x in (
+                    sname, mygroup, row.get("group_name") or "",
+                    row.get("platform") or "", row.get("model") or "")).lower()
+                rows.append({"values": values, "tag": tag, "label": label,
+                             "mine": bool(g), "degr": bool(degr_now or degr_n), "blob": blob})
+
+        # 下拉选项随检测结果更新；若原选中项已消失则回退到「全部」
+        names = sorted({r["label"] for r in rows if r["label"] != "-"})
+        choices = ("全部", "只看我的") + tuple(names)
+        if hasattr(self, "ch_filter_cb"):
+            cur = self.ch_filter_var.get()
+            self.ch_filter_cb.configure(values=choices)
+            if cur not in choices:
+                self.ch_filter_var.set("全部")
+        sel = self.ch_filter_var.get() if hasattr(self, "ch_filter_var") else "全部"
+        kw = (self.ch_search_var.get() if hasattr(self, "ch_search_var") else "").strip().lower()
+        only_degr = bool(self.ch_only_degr_var.get()) if hasattr(self, "ch_only_degr_var") else False
+
+        shown = 0
+        for r in rows:
+            if sel == "只看我的" and not r["mine"]:
+                continue
+            if sel not in ("全部", "只看我的") and r["label"] != sel:
+                continue
+            if only_degr and not r["degr"]:
+                continue
+            if kw and kw not in r["blob"]:
+                continue
+            self.ch.insert("", "end", values=r["values"], tags=(r["tag"],))
+            shown += 1
         if hasattr(self, "ch_lf"):
-            self.ch_lf.configure(text="渠道状态 · 已匹配我的密钥分组 · 降级提醒 我的 {} / 全部 {}".format(degr_mine, degr_all))
+            self.ch_lf.configure(text="渠道状态 · 显示 {}/{} · 我的 {} · 降级提醒 我的 {} / 全部 {}".format(
+                shown, len(rows), sum(1 for r in rows if r["mine"]), degr_mine, degr_all))
+
+    def _clear_channel_filter(self):
+        self.ch_filter_var.set("全部")
+        self.ch_search_var.set("")
+        self.ch_only_degr_var.set(False)
+        self._render_channels()
 
     def _reload_cfg_after_sync(self, synced):
         """站点调价已写回 route_config.json：重载配置并重绘切换/价格/推荐页。"""
