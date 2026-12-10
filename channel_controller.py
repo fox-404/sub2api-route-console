@@ -1885,6 +1885,32 @@ class App:
     def _refresh_tiers(self):
         plat = self._current_platform()
         ladder = sorted(self.cfg.get("platforms", {}).get(plat, []), key=lambda x: x["rate"])
+        # 检测后按实时 /keys 校验配置档位：站点已删组或 key 已改绑，就不再列为候选。
+        # key_index 为空（未检测/接口异常）时跳过校验，避免把正常档位全过滤掉。
+        key_index = getattr(self, "_key_index", None) or {}
+        stale = []
+        if key_index:
+            valid = []
+            for tier in ladder:
+                kv = str(tier.get("key") or "").strip()
+                if not kv:
+                    valid.append(tier)  # 无 key 的手工档位无法校验，保留
+                    continue
+                live = key_index.get(kv)
+                live_group = str((live or {}).get("group") or "").strip()
+                cfg_group = str(tier.get("group") or "").strip()
+                if not live or (live_group and cfg_group and live_group != cfg_group):
+                    stale.append(tier)
+                else:
+                    valid.append(tier)
+            ladder = valid
+        sig = "|".join("{}:{}".format(plat, str(t.get("key") or t.get("label") or "")) for t in stale)
+        if stale and sig != getattr(self, "_stale_tier_sig", ""):
+            names = "、".join("{}×{}".format(t.get("group") or t.get("label"), t.get("rate"))
+                             for t in stale[:6])
+            self.log("注意：{} 个切换档位在站点已不存在或已改组（{}），已从候选档位隐藏，配置未删除".format(
+                len(stale), names), "WARN")
+        self._stale_tier_sig = sig
         # 本地保存的中转站源也作为候选档位：按 key 从检测的 /keys 索引反查真实分组
         # （真实组名/倍率/平台/站点地址），查不到才用 route_config 或手填兜底
         known_keys = {str(t.get("key") or "") for t in ladder if t.get("key")}
