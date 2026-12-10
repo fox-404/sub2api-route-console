@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "default": "",
+  "sources": [
+    {
+      "name": "示例源-改成你自己的",
+      "platform": "openai",
+      "url": "https://example.com/v1",
+      "key": "sk-EXAMPLE-REPLACE-ME",
+      "rate": 0.1
+    }
+  ]
+}

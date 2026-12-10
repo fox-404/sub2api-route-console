@@ -11,6 +11,7 @@ state.json
 channel_state.json
 route_state.json
 live_test_results.json
+api_sources.json
 
 # 使用记录 / 大体积数据
 _usage_all.json

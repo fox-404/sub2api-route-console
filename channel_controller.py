@@ -14,6 +14,8 @@
      结果写入 live_test_results.json 供路由消费；只有点按钮才发请求，启动/检测不实测。
   5. "推送到 WorkBuddy"按钮在界面内二次确认（不用 messagebox），走 route_router
      的备份 + 原子写回 models.json。
+  6. "中转站源"页集中管理 API 地址 + Key（只写本地 private/api_sources.json，不上传）：
+     默认源在刷新检测时只读探测 /models，所有源作为"模型与切换"页的候选档位。
 
 用法：
   python channel_controller.py            # 弹界面（默认启动后自动检测一次）
@@ -48,6 +50,7 @@ import model_price as mp
 import model_recommend as mrec
 import usage_cost as ucost
 import model_cost_check as mcc
+import api_sources as apis
 
 MODELS = paths.models_path()
 CFG = paths.cfg_path("route_config.json")
@@ -200,6 +203,7 @@ class App:
         self._render_recommend()
         self._render_usage_cost()
         self._render_sources()
+        self._render_api_sources()
         self._load_log_file()  # 载入历史日志到显示区
         self.root.after(200, self._draw_chart)  # 等 Canvas 有尺寸再画
         self._pump()
@@ -585,6 +589,60 @@ class App:
         self.src_status_var = tk.StringVar(value="")
         ttk.Label(op7, textvariable=self.src_status_var, foreground="#8e44ad").pack(side="left", padx=10)
 
+        # ===== Tab 8：API 中转站源（本地保存，供实测/检测/切换档位）
+        tab8 = ttk.Frame(nb)
+        nb.add(tab8, text="中转站源")
+        tab8.columnconfigure(0, weight=1)
+        tab8.rowconfigure(1, weight=1)
+        ttk.Label(tab8, text="管理 API 中转站地址 + Key（凭据只存本地 private/，不上传）。默认源用于渠道检测探测与切换档位候选。",
+                  foreground="#1a5490").grid(row=0, column=0, sticky="w", padx=6, pady=(6, 2))
+        sf8 = ttk.LabelFrame(tab8, text="已保存的源（双击可编辑）", padding=6)
+        sf8.grid(row=1, column=0, sticky="nsew", padx=6, pady=(0, 4))
+        scols = ("default", "name", "platform", "url", "key", "rate")
+        self.api_src_tv = ttk.Treeview(sf8, columns=scols, show="headings", selectmode="browse")
+        for c, t, w in zip(scols, ("默认", "名称", "平台", "地址", "Key(脱敏)", "倍率"),
+                           (48, 170, 76, 230, 150, 60)):
+            self.api_src_tv.heading(c, text=t)
+            self.api_src_tv.column(c, width=w, anchor="w")
+        self.api_src_tv.pack(fill="both", expand=True, side="left")
+        asb = ttk.Scrollbar(sf8, orient="vertical", command=self.api_src_tv.yview)
+        asb.pack(side="right", fill="y")
+        self.api_src_tv.configure(yscrollcommand=asb.set)
+        self.api_src_tv.tag_configure("is_default", foreground="#1a7a37")
+        self.api_src_tv.bind("<Double-1>", self._fill_api_src_form_from_sel)
+
+        op8 = ttk.Frame(tab8, padding=(6, 2))
+        op8.grid(row=2, column=0, sticky="ew")
+        ttk.Button(op8, text="★ 设为默认", command=self._set_default_api_source).pack(side="left", padx=2)
+        ttk.Button(op8, text="删除", command=self._delete_api_source).pack(side="left", padx=2)
+        ttk.Button(op8, text="填入自定义实测", command=self._fill_custom_from_api_source).pack(side="left", padx=2)
+        ttk.Button(op8, text="🔍 探测选中源", command=self._probe_selected_api_source).pack(side="left", padx=2)
+        self.api_src_status_var = tk.StringVar(value="")
+        ttk.Label(op8, textvariable=self.api_src_status_var, foreground="#8e44ad").pack(side="left", padx=10)
+
+        ef8 = ttk.LabelFrame(tab8, text="新增 / 编辑源", padding=6)
+        ef8.grid(row=3, column=0, sticky="ew", padx=6, pady=(0, 6))
+        self.api_name_var = tk.StringVar()
+        self.api_platform_var = tk.StringVar(value="openai")
+        self.api_url_var = tk.StringVar()
+        self.api_key_var = tk.StringVar()
+        self.api_rate_var = tk.StringVar()
+        ttk.Label(ef8, text="名称:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(ef8, textvariable=self.api_name_var, width=22).grid(row=0, column=1, sticky="ew", padx=(2, 8))
+        ttk.Label(ef8, text="平台:").grid(row=0, column=2, sticky="w")
+        ttk.Combobox(ef8, textvariable=self.api_platform_var, values=apis.PLATFORMS,
+                     state="readonly", width=11).grid(row=0, column=3, sticky="w", padx=(2, 8))
+        ttk.Label(ef8, text="倍率:").grid(row=0, column=4, sticky="w")
+        ttk.Entry(ef8, textvariable=self.api_rate_var, width=8).grid(row=0, column=5, sticky="w")
+        ttk.Label(ef8, text="地址:").grid(row=1, column=0, sticky="w")
+        ttk.Entry(ef8, textvariable=self.api_url_var, width=44).grid(row=1, column=1, columnspan=4, sticky="ew", padx=(2, 8))
+        ttk.Label(ef8, text="Key:").grid(row=2, column=0, sticky="w")
+        self.api_key_entry = ttk.Entry(ef8, textvariable=self.api_key_var, width=44, show="•")
+        self.api_key_entry.grid(row=2, column=1, columnspan=4, sticky="ew", padx=(2, 8))
+        ttk.Button(ef8, text="显示/隐藏", command=self._toggle_api_key_visible).grid(row=2, column=5, sticky="w", padx=(2, 4))
+        ttk.Button(ef8, text="💾 保存源", command=self._save_api_source).grid(row=2, column=6, sticky="w")
+        ef8.columnconfigure(1, weight=1)
+
     # ------------------------------------------------------------ 日志/队列
     def log(self, msg, level="INFO"):
         text = write_log(msg, level)
@@ -760,6 +818,8 @@ class App:
                 data["_price_fetch"] = self.auto_refresh_prices_if_stale()
                 # /usage 明细缓存过期时自动抓取，供「实际计费比价」页使用；失败不影响渠道检测
                 data["_usage_fetch"] = self.auto_fetch_usage_if_stale()
+                # 默认中转站源只读探测（GET /models），结果给「中转站源」页显示
+                data["_api_source"] = self.probe_default_source()
                 return ("ok", data)
             except Exception as exc:
                 err = str(exc)
@@ -799,8 +859,18 @@ class App:
             elif uf.get("status") == "error":
                 self.msgq.put(("log", "[{}] /usage 自动抓取失败：{}".format(
                     datetime.now().strftime("%H:%M:%S"), uf.get("error"))))
-            self.feedback("检测完成：总体 {}（渠道表已刷新{}）".format(
-                sev, "，/usage 已更新" if uf.get("status") == "ok" else ""),
+            probe = data.get("_api_source") or {}
+            if hasattr(self, "api_src_status_var"):
+                if probe.get("name"):
+                    text = ("OK  HTTP {}  {} 个模型".format(probe.get("status"), probe.get("models"))
+                            if probe.get("ok") else "FAIL  HTTP {}  {}".format(
+                                probe.get("status"), str(probe.get("error"))[:50]))
+                    self.api_src_status_var.set("默认源「{}」探测：{}".format(probe["name"], text))
+                else:
+                    self.api_src_status_var.set("默认源：未设置（可在『中转站源』页添加）")
+            self.feedback("检测完成：总体 {}（渠道表已刷新{}{}）".format(
+                sev, "，/usage 已更新" if uf.get("status") == "ok" else "",
+                "，默认源{}".format("OK" if probe.get("ok") else "FAIL") if probe.get("name") else ""),
                 "ok" if sev == "OK" else "warn")
 
         self._run_bg(job, done, "渠道检测失败")
@@ -1194,6 +1264,150 @@ class App:
         self._draw_chart()
         self.feedback("数据源已保存：启用 {} 个榜，推荐/图表已刷新".format(n_on), "ok")
         self.src_status_var.set("已保存 ✔ 启用 {}/{}".format(n_on, len(self._src_list)))
+
+    # ------------------------------------------------------------ API 中转站源
+    def _render_api_sources(self):
+        if not hasattr(self, "api_src_tv"):
+            return
+        self.api_src_tv.delete(*self.api_src_tv.get_children())
+        doc = apis.load_sources()
+        self._api_src_doc = doc
+        for src in doc["sources"]:
+            is_def = src.get("name") == doc.get("default")
+            self.api_src_tv.insert("", "end", values=(
+                "★" if is_def else "", src.get("name") or "-", apis.guess_platform(src),
+                src.get("url") or "-", apis.mask_key(src.get("key")), src.get("rate") or "-"),
+                tags=("is_default",) if is_def else ())
+        self.api_src_status_var.set("共 {} 个源 · 默认：{}".format(
+            len(doc["sources"]), doc.get("default") or "未设置"))
+
+    def _selected_api_source(self):
+        sel = self.api_src_tv.selection()
+        if not sel:
+            self.feedback("先选中一个中转站源", "warn")
+            return None
+        doc = getattr(self, "_api_src_doc", apis.load_sources())
+        idx = self.api_src_tv.index(sel[0])
+        sources = doc.get("sources") or []
+        return sources[idx] if idx < len(sources) else None
+
+    def _fill_api_src_form_from_sel(self, event=None):
+        src = self._selected_api_source()
+        if not src:
+            return
+        self.api_name_var.set(src.get("name") or "")
+        self.api_platform_var.set(apis.guess_platform(src))
+        self.api_url_var.set(src.get("url") or "")
+        self.api_key_var.set(src.get("key") or "")
+        self.api_rate_var.set(str(src.get("rate") or ""))
+        self.feedback("已把「{}」填入编辑框，改完点『保存源』".format(src.get("name")))
+
+    def _toggle_api_key_visible(self):
+        cur = self.api_key_entry.cget("show")
+        self.api_key_entry.configure(show="" if cur == "•" else "•")
+
+    def _save_api_source(self):
+        name = self.api_name_var.get().strip()
+        url = self.api_url_var.get().strip().rstrip("/")
+        key = self.api_key_var.get().strip()
+        if not name or not url or not key:
+            self.feedback("名称/地址/Key 都不能为空", "warn")
+            return
+        if not url.startswith("http"):
+            self.feedback("地址必须以 http:// 或 https:// 开头", "warn")
+            return
+        rate_raw = self.api_rate_var.get().strip()
+        rate = None
+        if rate_raw:
+            try:
+                rate = float(rate_raw)
+            except ValueError:
+                self.feedback("倍率必须是数字，如 0.035", "warn")
+                return
+        doc = apis.load_sources()
+        src = {"name": name, "platform": self.api_platform_var.get().strip() or "openai",
+               "url": url, "key": key, "rate": rate}
+        replaced = False
+        for i, old in enumerate(doc["sources"]):
+            if old.get("name") == name:
+                doc["sources"][i] = src
+                replaced = True
+                break
+        if not replaced:
+            doc["sources"].append(src)
+        if not doc.get("default"):
+            doc["default"] = name
+        try:
+            apis.save_sources(doc)
+        except Exception as exc:
+            self.feedback("保存源失败：{}".format(str(exc)[:160]), "err")
+            return
+        self._render_api_sources()
+        self._refresh_tiers()
+        self.feedback("已{}源「{}」；切换档位候选已刷新".format("更新" if replaced else "保存", name), "ok")
+        self.log("[SOURCE] saved {} @ {} key={}".format(name, url, apis.mask_key(key)))
+
+    def _delete_api_source(self):
+        src = self._selected_api_source()
+        if not src:
+            return
+        doc = apis.load_sources()
+        doc["sources"] = [s for s in doc["sources"] if s.get("name") != src.get("name")]
+        if doc.get("default") == src.get("name"):
+            doc["default"] = doc["sources"][0]["name"] if doc["sources"] else ""
+        apis.save_sources(doc)
+        self._render_api_sources()
+        self._refresh_tiers()
+        self.feedback("已删除源「{}」".format(src.get("name")), "warn")
+
+    def _set_default_api_source(self):
+        src = self._selected_api_source()
+        if not src:
+            return
+        doc = apis.load_sources()
+        doc["default"] = src.get("name")
+        apis.save_sources(doc)
+        self._render_api_sources()
+        self.feedback("默认源已设为「{}」（下次检测会探测它）".format(src.get("name")), "ok")
+
+    def _fill_custom_from_api_source(self):
+        src = self._selected_api_source()
+        if not src:
+            return
+        self.custom_url_var.set(src.get("url") or "")
+        self.custom_key_var.set(src.get("key") or "")
+        self.custom_result_var.set("已填入「{}」的地址与 Key；填模型后点『测试这个』。".format(src.get("name")))
+        self.feedback("已把源「{}」填入自定义实测".format(src.get("name")))
+
+    def _probe_selected_api_source(self):
+        src = self._selected_api_source()
+        if not src:
+            return
+        self.api_src_status_var.set("探测中…")
+
+        def work():
+            r = apis.probe_source(src)
+
+            def done():
+                text = ("OK  HTTP {}  {}s  {} 个模型".format(r["status"], r["sec"], r["models"])
+                        if r["ok"] else
+                        "FAIL  HTTP {}  {}s  {}".format(r["status"], r["sec"], r["error"][:60]))
+                self.api_src_status_var.set("「{}」{}".format(src.get("name"), text))
+                self.feedback("探测源「{}」{}".format(src.get("name"), "OK" if r["ok"] else "FAIL"),
+                              "ok" if r["ok"] else "err")
+            self.after(0, done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def probe_default_source(self):
+        """检测线程调用：探测默认源，结果写进检测数据；不弹窗、不发 chat 请求。"""
+        src = apis.default_source()
+        if not src:
+            return {"name": "", "ok": False, "status": 0, "sec": 0, "models": 0,
+                    "error": "未设置默认源"}
+        r = apis.probe_source(src)
+        r["name"] = src.get("name") or ""
+        return r
 
     def _render_recommend(self):
         """模型推荐页：每平台 性能/性价比/综合 三个。"""
@@ -1628,6 +1842,11 @@ class App:
     def _refresh_tiers(self):
         plat = self._current_platform()
         ladder = sorted(self.cfg.get("platforms", {}).get(plat, []), key=lambda x: x["rate"])
+        # 本地保存的中转站源也作为候选档位（只读，不写回 route_config）
+        for src in (apis.load_sources().get("sources") or []):
+            tier = apis.to_tier(src, self.cfg)
+            if tier["platform"] == plat:
+                ladder.append(tier)
         labels = ["{} | ×{}".format(t.get("group") or t.get("label"), t.get("rate")) for t in ladder]
         self.tier_cb.configure(values=labels)
         if labels:
