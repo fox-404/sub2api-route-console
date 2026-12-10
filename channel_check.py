@@ -143,6 +143,8 @@ def get_my_key_groups(base, token, timeout):
         row["keys"].append({
             "id": k.get("id"), "name": k.get("name"), "status": k.get("status"),
             "last_used": k.get("last_used_at"), "usage_7d": k.get("usage_7d"),
+            # key 值只用于按 key 反查分组，render_site 不读这个字段
+            "key": k.get("key"),
         })
     out = []
     for row in groups.values():
@@ -665,7 +667,10 @@ def check_all(short="90m", long="7d", timeout=30, only=None):
     hist = load_rate_history()
     if not hist.get("groups"):
         hist = seed_rate_history()
-    out = {"checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "sites": {}}
+    out = {"checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "sites": {},
+           # 按密钥值索引它绑定的分组（供「中转站源」按 key 反查真实组名/倍率/平台）
+           # 独立字段、不并入 groups，避免 render_site 把 key 写进报告
+           "key_index": {}}
     for site in SITES:
         if only and site["key"] != only:
             continue
@@ -675,6 +680,16 @@ def check_all(short="90m", long="7d", timeout=30, only=None):
         groups = get_my_key_groups(base, token, timeout)
         result = v2_check(base, token, short, long, timeout) if site["api"] == "v2" else v1_check(base, token, timeout)
         result["groups"] = groups
+        # key -> 真实分组索引：{key: {site, group, platform, rate, url}}
+        for grp in groups:
+            for krow in (grp.get("keys") or []):
+                kv = str(krow.get("key") or "").strip()
+                if kv:
+                    out["key_index"][kv] = {
+                        "site": site["key"], "group": grp.get("name"),
+                        "platform": grp.get("platform"), "rate": grp.get("rate"),
+                        "url": base.rstrip("/") + "/v1",
+                    }
         result["rate_changes"] = diff_group_rates(site["key"], groups, hist)
         # 实际调用日志：只对抽奖站抓（用户指定 790053500.com/usage）；失败不影响主监控
         if site["key"] == "lottery":

@@ -192,6 +192,8 @@ class App:
         accounts = load_json(cc.ACCOUNTS, {})
         cc.SITE_URL = {k: accounts[k]["base_url"] for k in ("checkin", "lottery") if k in accounts}
         self.site_by_key = {s["key"]: s for s in cc.SITES}
+        # 检测时从 /keys 读到的 key→真实分组索引，供「中转站源」按 key 生成档位
+        self._key_index = {}
 
         root.title("Model Route Console  —  检测 / 实测 / 切换源 / 推送 WorkBuddy")
         root.geometry("1400x920")
@@ -204,6 +206,7 @@ class App:
         self._render_usage_cost()
         self._render_sources()
         self._render_api_sources()
+        self._autofit_all()  # 按内容自适应各表格列宽
         self._load_log_file()  # 载入历史日志到显示区
         self.root.after(200, self._draw_chart)  # 等 Canvas 有尺寸再画
         self._pump()
@@ -656,6 +659,33 @@ class App:
         lv = {"info": "INFO", "ok": "OK", "warn": "WARN", "err": "ERROR"}.get(level, "INFO")
         self.log(msg, lv)
 
+    def _autofit_tree(self, tree, min_w=52, max_w=320, sample_limit=400):
+        """按表头+当前行内容自适应列宽（中文按 2 字符宽算）。
+        只调列宽、不改数据；数值列能看全，超长内容截到 max_w 防止撑爆界面。"""
+        if tree is None:
+            return
+        cols = list(tree["columns"])
+        if not cols:
+            return
+        heads = {c: str(tree.heading(c, "text") or "") for c in cols}
+        widths = {c: len(heads[c]) * 12 + 20 for c in cols}  # 表头（含中文）
+        kids = tree.get_children()
+        step = max(1, len(kids) // sample_limit) if len(kids) > sample_limit else 1
+        for i in range(0, len(kids), step):
+            vals = tree.item(kids[i], "values") or ()
+            for c, v in zip(cols, vals):
+                s = str(v if v is not None else "")
+                # 中文/全角按 2 个西文字符宽估算
+                w = sum(2 if ord(ch) > 127 else 1 for ch in s)
+                widths[c] = max(widths[c], w * 8 + 16)
+        for c in cols:
+            tree.column(c, width=max(min_w, min(max_w, widths[c])))
+
+    def _autofit_all(self):
+        for name in ("rate_tv", "ch", "price_tv", "tv", "pv", "rec_tv",
+                     "uc_tv", "src_tv", "api_src_tv"):
+            self._autofit_tree(getattr(self, name, None))
+
     def _pump(self):
         """后台线程只往队列塞结果，UI 更新统一在主线程做。"""
         try:
@@ -669,11 +699,13 @@ class App:
                     self.data = payload
                     self._render_channels()
                     self._render_rate_changes(payload.get("rate_changes") or [])
+                    self._autofit_all()
                     self.log("渠道检测完成：总体 {}".format(payload.get("severity")))
                 elif kind == "price":
                     self.feedback("模型广场价格已自动刷新：{} 个模型".format(payload.get("count", 0)), "ok")
                 elif kind == "usage":
                     self._render_usage_cost()
+                    self._autofit_tree(self.uc_tv)
                     self.feedback("/usage 已自动抓取 {} 条，实际计费比价已刷新".format(
                         payload.get("count", 0)), "ok")
                 elif kind == "test":
@@ -840,6 +872,9 @@ class App:
             self.status_var.set("总体 {}".format(sev))
             self.status_lbl.configure(foreground=color)
             self.msgq.put(("channels", data))
+            # 更新 key→分组索引并重刷档位下拉，让「中转站源」按 key 显示真实分组
+            self._key_index = data.get("key_index") or {}
+            self._refresh_tiers()
             synced = data.get("ladder_synced") or []
             if synced:
                 self._reload_cfg_after_sync(synced)
@@ -1043,6 +1078,7 @@ class App:
         if hasattr(self, "ch_lf"):
             self.ch_lf.configure(text="渠道状态 · 显示 {}/{} · 我的 {} · 降级提醒 我的 {} / 全部 {}".format(
                 shown, len(rows), sum(1 for r in rows if r["mine"]), degr_mine, degr_all))
+        self._autofit_tree(self.ch)
 
     def _clear_channel_filter(self):
         self.ch_filter_var.set("全部")
@@ -1108,6 +1144,7 @@ class App:
             self.rate_tv.insert("", "end", values=(
                 sname.get(c.get("site"), c.get("site")), c.get("group") or "-",
                 old, new, change, flag), tags=(tag,))
+        self._autofit_tree(self.rate_tv)
 
     # ------------------------------------------------------------ 模型表
     def _render_models(self):
@@ -1189,6 +1226,7 @@ class App:
             self.tv.insert("", "end", values=(
                 mark, mid, plat, status, label, price_text, diff_text, key_text, url_text),
                 tags=tags)
+        self._autofit_tree(self.tv)
 
     # ------------------------------------------------------------ 数据源设置
     def _render_sources(self, keep=False):
@@ -1207,6 +1245,7 @@ class App:
                 tags=("on" if s["enabled"] else "off",))
         n_on = sum(1 for s in self._src_list if s["enabled"])
         self.src_status_var.set("已启用 {}/{} 个榜".format(n_on, len(self._src_list)))
+        self._autofit_tree(self.src_tv)
 
     def _toggle_source_row(self, event=None):
         sel = self.src_tv.selection()
@@ -1280,6 +1319,7 @@ class App:
                 tags=("is_default",) if is_def else ())
         self.api_src_status_var.set("共 {} 个源 · 默认：{}".format(
             len(doc["sources"]), doc.get("default") or "未设置"))
+        self._autofit_tree(self.api_src_tv)
 
     def _selected_api_source(self):
         sel = self.api_src_tv.selection()
@@ -1435,6 +1475,7 @@ class App:
                     plat, p["label"], p["model"], "位次{:.0f}".format(p["relative"]),
                     "${:.5f}".format(p["actual_k"]), detail),
                     tags=(tag_of.get(p["label"], ""),))
+        self._autofit_tree(self.rec_tv)
 
     def _on_board_change(self, event=None):
         s = self.chart_board_var.get()
@@ -1734,6 +1775,7 @@ class App:
                 verdict = "DS最便宜比GPT便宜{:.1f}倍".format(c["ratio"])
             self.usage_cmp_var.set("{} | 实际 ${:.7f} vs ${:.7f}/1K".format(
                 verdict, c.get("gpt_min", 0), c.get("ds_min", 0)))
+        self._autofit_tree(self.uc_tv)
 
     def _render_prices(self):
         """刷新价格表 + 模型表里的价格列（两处口径一致）。"""
@@ -1746,6 +1788,7 @@ class App:
                 r["id"], r["group"] or "锁定/未登记",
                 "" if r["rate"] is None else "×{}".format(r["rate"]),
                 r["input_text"], r["output_text"]))
+        self._autofit_tree(self.price_tv)
         # 模型表的价格列同步重绘（不动选择状态）
         self._redraw_models_keep_selection()
 
@@ -1842,11 +1885,19 @@ class App:
     def _refresh_tiers(self):
         plat = self._current_platform()
         ladder = sorted(self.cfg.get("platforms", {}).get(plat, []), key=lambda x: x["rate"])
-        # 本地保存的中转站源也作为候选档位（只读，不写回 route_config）
+        # 本地保存的中转站源也作为候选档位：按 key 从检测的 /keys 索引反查真实分组
+        # （真实组名/倍率/平台/站点地址），查不到才用 route_config 或手填兜底
+        known_keys = {str(t.get("key") or "") for t in ladder if t.get("key")}
         for src in (apis.load_sources().get("sources") or []):
-            tier = apis.to_tier(src, self.cfg)
-            if tier["platform"] == plat:
-                ladder.append(tier)
+            tier = apis.to_tier(src, self.cfg, getattr(self, "_key_index", None))
+            if tier["platform"] != plat:
+                continue
+            # 同一把 key 若 route_config 已有档位，不再重复列一遍
+            if tier.get("key") and tier["key"] in known_keys:
+                continue
+            ladder.append(tier)
+            if tier.get("key"):
+                known_keys.add(tier["key"])
         labels = ["{} | ×{}".format(t.get("group") or t.get("label"), t.get("rate")) for t in ladder]
         self.tier_cb.configure(values=labels)
         if labels:
@@ -1956,6 +2007,7 @@ class App:
             self.pv.insert("", "end", values=(
                 mid, p.get("from_group") or p.get("from_label"),
                 p.get("group") or p.get("label"), price_text, note))
+        self._autofit_tree(self.pv)
         cnt = len(self.pending)
         self.hint_var.set("待推送 {} 项".format(cnt) if cnt else "")
 

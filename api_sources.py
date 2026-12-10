@@ -76,29 +76,59 @@ def guess_platform(src):
     return "openai"
 
 
-def to_tier(src, cfg=None):
-    """把已保存的源转换成切换档位（platform/key/url/rate/group/label）。"""
+def to_tier(src, cfg=None, key_index=None):
+    """把已保存的源转换成切换档位。
+
+    优先级（关键）：
+    1) key_index（刷新检测时从 /keys 读到的 key→分组映射）：按 key 精确反查，
+       用站点真实组名 / 倍率 / 平台 / 站点地址 —— 这才是"不同 key 对应不同分组"的本意。
+    2) route_config 里同 key 的既有档位（离线时兜底倍率）。
+    3) 手填字段（仅当上面都没有）。
+    """
+    key = str(src.get("key") or "").strip()
+    resolved = (key_index or {}).get(key) if key_index else None
     platform = guess_platform(src)
     name = str(src.get("name") or "未命名源")
     rate = src.get("rate")
-    try:
-        rate = float(rate) if rate not in (None, "") else None
-    except (TypeError, ValueError):
-        rate = None
-    if rate is None and cfg:
-        for tier in (cfg.get("platforms") or {}).get(platform, []):
-            if tier.get("key") == src.get("key"):
-                rate = tier.get("rate")
+    url = src.get("url") or ""
+    group = None
+    source = "manual"
+
+    if resolved:
+        group = resolved.get("group") or None
+        platform = resolved.get("platform") or platform
+        rate = resolved.get("rate") if resolved.get("rate") is not None else rate
+        url = resolved.get("url") or url
+        source = "keys"
+    elif cfg and key:
+        for plat, ladder in (cfg.get("platforms") or {}).items():
+            for tier in ladder:
+                if tier.get("key") == key:
+                    platform = plat
+                    group = tier.get("group") or tier.get("label")
+                    rate = tier.get("rate") if tier.get("rate") is not None else rate
+                    url = tier.get("url") or url
+                    source = "cfg"
+                    break
+            if source == "cfg":
                 break
-    label = "源/" + name
+
+    try:
+        rate = float(rate) if rate not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        rate = 0.0
+    # 档位显示真实分组名；反查不到才退化成「源/名称」
+    group = group or ("源/" + name)
     return {
-        "key": src.get("key") or "",
-        "url": src.get("url") or "",
+        "key": key,
+        "url": url,
         "platform": platform,
-        "rate": float(rate) if rate is not None else 0.0,
-        "group": label,
-        "label": label,
+        "rate": rate,
+        "group": group,
+        "label": group,
         "_source": True,
+        "_source_name": name,
+        "_resolved_by": source,
     }
 
 
