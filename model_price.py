@@ -27,7 +27,7 @@ if BASE_DIR not in sys.path:
 
 import channel_check as cc
 
-CACHE = os.path.join(BASE_DIR, "model_prices.json")
+CACHE = paths.cfg_path("model_prices.json")
 ROUTE_CFG = paths.cfg_path("route_config.json")
 MODELS = os.path.join(os.path.expanduser("~"), ".workbuddy", "models.json")
 USD_TO_CNY = 7.2  # 参考汇率，仅用于估算展示
@@ -114,7 +114,7 @@ def fetch():
     }
     save_json(CACHE, doc)
     # 同时写模型×分组完整关系（推荐模块数据源）
-    full_path = os.path.join(BASE_DIR, "_plaza_full.json")
+    full_path = paths.cfg_path("_plaza_full.json")
     save_json(full_path, full_rows)
     return doc
 

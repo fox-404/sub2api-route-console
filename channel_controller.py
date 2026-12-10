@@ -590,6 +590,8 @@ class App:
                     self._render_channels()
                     self._render_rate_changes(payload.get("rate_changes") or [])
                     self.log("渠道检测完成：总体 {}".format(payload.get("severity")))
+                elif kind == "price":
+                    self.feedback("模型广场价格已自动刷新：{} 个模型".format(payload.get("count", 0)), "ok")
                 elif kind == "usage":
                     self._render_usage_cost()
                     self.feedback("/usage 已自动抓取 {} 条，实际计费比价已刷新".format(
@@ -685,18 +687,38 @@ class App:
             self.auto_job = self.root.after(1200000, self._auto_tick)
 
     # ------------------------------------------------------------ 价格刷新
+    def auto_refresh_prices_if_stale(self):
+        """价格缓存超过 24h 自动抓两站模型广场；24h 内直接跳过。"""
+        try:
+            doc = mp.load_json(mp.CACHE, {})
+            fetched = doc.get("fetched_at")
+            if fetched:
+                from datetime import datetime as _dt
+                age = (_dt.now() - _dt.strptime(fetched, "%Y-%m-%d %H:%M:%S")).total_seconds() / 3600
+                if age < mp.CACHE_TTL_HOURS:
+                    return {"status": "skip", "count": len(doc.get("prices") or {})}
+            new = mp.fetch()
+            return {"status": "ok", "count": len(new.get("prices") or {}), "doc": new}
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)[:200]}
+
+    def _apply_price_doc(self, doc):
+        self.price_doc = doc
+        self._rebuild_price_rows()
+        self._render_prices()
+        self._render_models()
+        self._render_recommend()
+        self._draw_chart()
+
     def refresh_prices(self):
-        """点按钮才联网抓两站模型广场官方价，后台执行，不卡界面。"""
+        """手动强制抓两站模型广场官方价，后台执行，不卡界面。"""
         self.feedback("价格刷新中：登录两站抓模型广场官方价…")
 
         def job():
             return mp.fetch()
 
         def done(doc):
-            self.price_doc = doc
-            self._render_prices()
-            self._render_recommend()
-            self._draw_chart()
+            self._apply_price_doc(doc)
             n = len(doc.get("prices") or {})
             self.feedback("价格已刷新：{} 个模型官方价，按你的分组倍率折算每千 token".format(n), "ok")
 
@@ -712,6 +734,8 @@ class App:
             cc.SITE_URL = {k: accounts[k]["base_url"] for k in ("checkin", "lottery") if k in accounts}
             try:
                 data = cc.check_all()
+                # 模型广场价格缓存超过 24h 自动刷新；失败不影响渠道检测
+                data["_price_fetch"] = self.auto_refresh_prices_if_stale()
                 # /usage 明细缓存过期时自动抓取，供「实际计费比价」页使用；失败不影响渠道检测
                 data["_usage_fetch"] = self.auto_fetch_usage_if_stale()
                 return ("ok", data)
@@ -740,6 +764,13 @@ class App:
             if data.get("ladder_sync_error"):
                 self.msgq.put(("log", "[{}] 切换档位倍率同步失败：{}".format(
                     datetime.now().strftime("%H:%M:%S"), data["ladder_sync_error"])))
+            pf = data.get("_price_fetch") or {}
+            if pf.get("status") == "ok":
+                self._apply_price_doc(pf["doc"])
+                self.msgq.put(("price", pf))
+            elif pf.get("status") == "error":
+                self.msgq.put(("log", "[{}] 价格自动刷新失败：{}".format(
+                    datetime.now().strftime("%H:%M:%S"), pf.get("error"))))
             uf = data.get("_usage_fetch") or {}
             if uf.get("status") == "ok":
                 self.msgq.put(("usage", uf))
@@ -1111,7 +1142,7 @@ class App:
         rows = mrec.load_rows()
         if not rows:
             self.rec_tv.insert("", "end", values=(
-                "-", "-", "无数据：点顶栏『刷新价格』抓模型广场", "-", "-", "-"))
+                "-", "-", "无数据：点『刷新检测』自动抓模型广场", "-", "-", "-"))
             return
         cfg = load_json(CFG, {})
         rec = mrec.recommend(mrec.build(rows, cfg))
@@ -1152,7 +1183,7 @@ class App:
         import math
         rows = mrec.load_rows()
         if not rows:
-            c.create_text(W // 2, H // 2, text="无数据：点顶栏『刷新价格』", fill="#888")
+            c.create_text(W // 2, H // 2, text="无数据：点『刷新检测』自动抓模型广场", fill="#888")
             return
         # 倍率数据不完整时不出图——不用官方价冒充"你的价"误导
         if not any(r.get("rate") is not None for r in rows):
@@ -1160,7 +1191,7 @@ class App:
                           text="等待分组倍率数据…", fill="#8e44ad",
                           font=("Microsoft YaHei UI", 12, "bold"))
             c.create_text(W // 2, H // 2 + 16,
-                          text="点顶栏『刷新价格』抓两站模型广场，拿到倍率后再画图",
+                          text="点『刷新检测』自动抓两站模型广场，拿到倍率后再画图",
                           fill="#888", font=("Microsoft YaHei UI", 10))
             return
         board_sel = self.chart_board_var.get().split("=")[0] if hasattr(self, "chart_board_var") else "eci"
@@ -1169,7 +1200,7 @@ class App:
         scored = mrec.build(rows, load_json(CFG, {}), board=board_sel)
         if not scored:
             c.create_text(W // 2, H // 2,
-                          text="『{}』榜无匹配模型：换一个榜或点『刷新价格』".format(mrec.BOARDS[board_sel][0]),
+                          text="『{}』榜无匹配模型：换一个榜或点『刷新检测』".format(mrec.BOARDS[board_sel][0]),
                           fill="#888")
             return
         rec = mrec.recommend(scored)
