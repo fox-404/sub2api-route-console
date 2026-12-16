@@ -18,7 +18,12 @@ PLATFORMS = ("openai", "anthropic", "deepseek")
 
 
 def load_sources():
-    """返回 {"default": 名称或空, "sources": [源字典, ...]}，文件缺失时返回空。"""
+    """返回 {"default": 名称或空, "sources": [源字典, ...]}，文件缺失时返回空。
+
+    示例文件只作格式模板，绝不当成真实源加载（否则占位源会混进切换档位）。
+    """
+    if str(SOURCES).endswith(".example.json"):
+        return {"default": "", "sources": []}
     try:
         with open(SOURCES, encoding="utf-8") as f:
             doc = json.load(f)
