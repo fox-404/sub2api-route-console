@@ -47,6 +47,80 @@ def save_sources(doc):
     os.replace(tmp, SOURCES)
 
 
+def import_keys_from_accounts(accounts, timeout=30):
+    """登录每个站点读 /keys，把每把 key 按其绑定分组生成/更新为中转站源。
+
+    只读登录 + /keys，不发任何 chat 请求。按完整 key 去重：已存在的 key 只更新
+    站点真实的 group/rate/platform/url，保留用户改过的 name 和默认源设置。
+    返回 {"added": [name..], "updated": [name..], "errors": [str..], "total": n}。
+    """
+    import channel_check as cc
+
+    doc = load_sources()
+    existing = {}
+    for src in (doc.get("sources") or []):
+        kv = str(src.get("key") or "").strip()
+        if kv:
+            existing[kv] = src
+    used_names = {str(s.get("name") or "") for s in (doc.get("sources") or [])}
+    added, updated, errors = [], [], []
+
+    for site, cfg in (accounts or {}).items():
+        if not isinstance(cfg, dict) or not cfg.get("base_url"):
+            continue  # 跳过 _说明 / options 等非站点条目
+        base = str(cfg["base_url"]).rstrip("/")
+        url = base + "/v1"
+        try:
+            token = cc.login(cfg, timeout)
+            groups = cc.get_my_key_groups(base, token, timeout)
+        except Exception as exc:
+            errors.append("{}: {}".format(site, str(exc)[:100]))
+            continue
+        for g in groups:
+            gname = str(g.get("name") or "").strip()
+            platform = str(g.get("platform") or "").strip().lower()
+            if platform not in PLATFORMS:
+                platform = guess_platform({"name": gname})
+            raw_rate = g.get("rate")
+            try:
+                rate = float(raw_rate) if raw_rate not in (None, "") else None
+            except (TypeError, ValueError):
+                rate = None
+            for k in (g.get("keys") or []):
+                kv = str(k.get("key") or "").strip()
+                if not kv:
+                    continue
+                kname = str(k.get("name") or "").strip() or gname or "key"
+                src = existing.get(kv)
+                if src is not None:
+                    changed = False
+                    for field, val in (("group", gname), ("platform", platform),
+                                       ("rate", rate), ("url", url), ("site", site)):
+                        if val is not None and src.get(field) != val:
+                            src[field] = val
+                            changed = True
+                    if changed:
+                        updated.append("{}/{}".format(site, kname))
+                else:
+                    base_name = "{}/{}".format(site, kname)
+                    name = base_name
+                    n = 2
+                    while name in used_names:
+                        name = "{}({})".format(base_name, n)
+                        n += 1
+                    new = {"name": name, "platform": platform, "url": url,
+                           "key": kv, "rate": rate, "group": gname, "site": site}
+                    doc.setdefault("sources", []).append(new)
+                    existing[kv] = new
+                    used_names.add(name)
+                    added.append(name)
+
+    if added or updated:
+        save_sources(doc)
+    return {"added": added, "updated": updated, "errors": errors,
+            "total": len(existing)}
+
+
 def mask_key(key):
     s = str(key or "")
     if not s:
@@ -96,8 +170,9 @@ def to_tier(src, cfg=None, key_index=None):
     name = str(src.get("name") or "未命名源")
     rate = src.get("rate")
     url = src.get("url") or ""
-    group = None
-    source = "manual"
+    # 自动读取时已把站点真实分组写进源，作为无 key_index 时的兜底（不再退化成「源/名称」）
+    group = str(src.get("group") or "").strip() or None
+    source = "saved" if group else "manual"
 
     if resolved:
         group = resolved.get("group") or None

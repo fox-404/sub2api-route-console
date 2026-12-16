@@ -616,6 +616,7 @@ class App:
 
         op8 = ttk.Frame(tab8, padding=(6, 2))
         op8.grid(row=2, column=0, sticky="ew")
+        ttk.Button(op8, text="↻ 登录读取全部 Key", command=self._import_keys_from_sites).pack(side="left", padx=2)
         ttk.Button(op8, text="★ 设为默认", command=self._set_default_api_source).pack(side="left", padx=2)
         ttk.Button(op8, text="删除", command=self._delete_api_source).pack(side="left", padx=2)
         ttk.Button(op8, text="填入自定义实测", command=self._fill_custom_from_api_source).pack(side="left", padx=2)
@@ -1320,6 +1321,33 @@ class App:
         self.api_src_status_var.set("共 {} 个源 · 默认：{}".format(
             len(doc["sources"]), doc.get("default") or "未设置"))
         self._autofit_tree(self.api_src_tv)
+
+    def _import_keys_from_sites(self):
+        """登录 accounts 里所有站点，读 /keys 把每把 key 按真实分组自动加入/更新源配置。"""
+        self.api_src_status_var.set("登录中，读取全部站点的 Key…")
+
+        def work():
+            try:
+                r = apis.import_keys_from_accounts(cc.load_accounts(), timeout=30)
+                def done():
+                    self._render_api_sources()
+                    self._refresh_tiers()
+                    msg = "读取完成：新增 {} · 更新 {} · 共 {} 个源".format(
+                        len(r["added"]), len(r["updated"]), r["total"])
+                    if r["errors"]:
+                        msg += " · 失败：{}".format("；".join(r["errors"])[:120])
+                    self.api_src_status_var.set(msg)
+                    self.feedback(msg, "warn" if r["errors"] else "ok")
+                    self.log("[SOURCE] import keys: +{}~{} ={} errs={}".format(
+                        len(r["added"]), len(r["updated"]), r["total"], len(r["errors"])))
+                self.after(0, done)
+            except Exception as exc:
+                def fail():
+                    self.api_src_status_var.set("读取失败：{}".format(str(exc)[:80]))
+                    self.feedback("读取站点 Key 失败：{}".format(str(exc)[:120]), "err")
+                self.after(0, fail)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _selected_api_source(self):
         sel = self.api_src_tv.selection()
