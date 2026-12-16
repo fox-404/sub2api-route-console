@@ -51,6 +51,7 @@ import model_recommend as mrec
 import usage_cost as ucost
 import model_cost_check as mcc
 import api_sources as apis
+import desktop_clients as dc
 
 MODELS = paths.models_path()
 CFG = paths.cfg_path("route_config.json")
@@ -206,6 +207,7 @@ class App:
         self._render_usage_cost()
         self._render_sources()
         self._render_api_sources()
+        self._refresh_dc_options()  # 桌面端切换：载入源/模型并生成默认配置
         self._autofit_all()  # 按内容自适应各表格列宽
         self._load_log_file()  # 载入历史日志到显示区
         self.root.after(200, self._draw_chart)  # 等 Canvas 有尺寸再画
@@ -646,6 +648,70 @@ class App:
         ttk.Button(ef8, text="显示/隐藏", command=self._toggle_api_key_visible).grid(row=2, column=5, sticky="w", padx=(2, 4))
         ttk.Button(ef8, text="💾 保存源", command=self._save_api_source).grid(row=2, column=6, sticky="w")
         ef8.columnconfigure(1, weight=1)
+
+        # ===== Tab 9：桌面端切换（按源 key + 模型生成各桌面端配置，不写客户端文件）
+        tab9 = ttk.Frame(nb)
+        nb.add(tab9, text="桌面端切换")
+        tab9.columnconfigure(0, weight=1)
+        tab9.rowconfigure(2, weight=1)
+        ttk.Label(tab9, text="选一个中转站源(Key) + 模型，生成各桌面客户端的连接配置；只生成文本供复制，不改客户端文件、不写环境变量。",
+                  foreground="#1a5490").grid(row=0, column=0, sticky="w", padx=6, pady=(6, 2))
+
+        sel9 = ttk.LabelFrame(tab9, text="选择：客户端 / 源 / 模型", padding=6)
+        sel9.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 4))
+        sel9.columnconfigure(1, weight=1)
+        self.dc_client_var = tk.StringVar()
+        self.dc_source_var = tk.StringVar()
+        self.dc_model_var = tk.StringVar()
+        self.dc_client_combo = ttk.Combobox(sel9, textvariable=self.dc_client_var, state="readonly", width=18)
+        client_labels = ["{}｜{}".format(c[1], c[3]) for c in dc.CLIENTS]
+        self.dc_client_combo["values"] = client_labels
+        self.dc_client_combo.current(0)
+        self.dc_client_combo.bind("<<ComboboxSelected>>", lambda e: self._gen_desktop_config())
+        ttk.Label(sel9, text="客户端:").grid(row=0, column=0, sticky="w")
+        self.dc_client_combo.grid(row=0, column=1, sticky="ew", padx=(2, 8))
+        ttk.Label(sel9, text="接口根地址:").grid(row=1, column=0, sticky="w")
+        self.dc_base_var = tk.StringVar(value=dc.DEFAULT_BASE)
+        ttk.Entry(sel9, textvariable=self.dc_base_var, width=34).grid(row=1, column=1, sticky="ew", padx=(2, 8))
+        ttk.Label(sel9, text="源(Key):").grid(row=2, column=0, sticky="w")
+        self.dc_source_combo = ttk.Combobox(sel9, textvariable=self.dc_source_var, state="readonly")
+        self.dc_source_combo.grid(row=2, column=1, sticky="ew", padx=(2, 8))
+        ttk.Label(sel9, text="模型 ID:").grid(row=3, column=0, sticky="w")
+        self.dc_model_combo = ttk.Combobox(sel9, textvariable=self.dc_model_var)
+        self.dc_model_combo.grid(row=3, column=1, sticky="ew", padx=(2, 8))
+        ttk.Button(sel9, text="↻ 刷新源/模型", command=self._refresh_dc_options).grid(row=0, column=2, padx=(2, 2))
+        ttk.Button(sel9, text="⚙ 生成配置", command=self._gen_desktop_config).grid(row=2, column=2, padx=(2, 2))
+
+        out9 = ttk.Frame(tab9)
+        out9.grid(row=2, column=0, sticky="nsew", padx=6, pady=(0, 6))
+        out9.columnconfigure(0, weight=1); out9.rowconfigure(1, weight=1)
+        out9.columnconfigure(1, weight=1)
+
+        cfgf = ttk.LabelFrame(out9, text="生成的配置 / 命令（复制后粘到客户端）", padding=6)
+        cfgf.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        cfgf.columnconfigure(0, weight=1); cfgf.rowconfigure(0, weight=1)
+        self.dc_config_text = tk.Text(cfgf, height=14, wrap="none", font=("Consolas", 10))
+        self.dc_config_text.grid(row=0, column=0, sticky="nsew")
+        dcsb = ttk.Scrollbar(cfgf, orient="vertical", command=self.dc_config_text.yview)
+        dcsb.grid(row=0, column=1, sticky="ns")
+        self.dc_config_text.configure(yscrollcommand=dcsb.set)
+
+        info9 = ttk.LabelFrame(out9, text="填写字段 / 操作步骤", padding=6)
+        info9.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        info9.columnconfigure(0, weight=1); info9.rowconfigure(0, weight=1)
+        self.dc_info_text = tk.Text(info9, height=14, wrap="word")
+        self.dc_info_text.grid(row=0, column=0, sticky="nsew")
+        isb = ttk.Scrollbar(info9, orient="vertical", command=self.dc_info_text.yview)
+        isb.grid(row=0, column=1, sticky="ns")
+        self.dc_info_text.configure(yscrollcommand=isb.set)
+
+        op9 = ttk.Frame(tab9, padding=(6, 2))
+        op9.grid(row=3, column=0, sticky="ew")
+        ttk.Button(op9, text="📋 复制配置", command=self._copy_dc_config).pack(side="left", padx=2)
+        ttk.Button(op9, text="🔑 复制 Key", command=self._copy_dc_key).pack(side="left", padx=2)
+        ttk.Button(op9, text="📖 打开教程", command=self._open_dc_doc).pack(side="left", padx=2)
+        self.dc_status_var = tk.StringVar(value="")
+        ttk.Label(op9, textvariable=self.dc_status_var, foreground="#8e44ad").pack(side="left", padx=10)
 
     # ------------------------------------------------------------ 日志/队列
     def log(self, msg, level="INFO"):
@@ -1476,6 +1542,119 @@ class App:
         r = apis.probe_source(src)
         r["name"] = src.get("name") or ""
         return r
+
+    # ------------------------------------------------------------ 桌面端切换
+    def _refresh_dc_options(self):
+        """刷新源下拉（11 把 key）与模型下拉（models.json 全部 ID）。"""
+        doc = apis.load_sources()
+        self._dc_sources = list(doc.get("sources") or [])
+        src_labels = ["{}｜{}｜×{}｜{}".format(
+            s.get("name") or "-",
+            apis.guess_platform(s),
+            s.get("rate") if s.get("rate") is not None else "-",
+            apis.mask_key(s.get("key"))) for s in self._dc_sources]
+        self.dc_source_combo["values"] = src_labels
+        if src_labels and (self.dc_source_combo.current() or -1) < 0:
+            # 优先默认源，其次第一个
+            pick = 0
+            for i, s in enumerate(self._dc_sources):
+                if s.get("name") == doc.get("default"):
+                    pick = i
+                    break
+            self.dc_source_combo.current(pick)
+        model_ids = dc.all_models(lambda: load_json(MODELS, []))
+        self.dc_model_combo["values"] = model_ids
+        if model_ids and not self.dc_model_var.get().strip():
+            self.dc_model_var.set(model_ids[0])
+        self.dc_status_var.set("源 {} 个 · 模型 {} 个".format(len(src_labels), len(model_ids)))
+        self._gen_desktop_config()
+
+    def _dc_current_source(self):
+        idx = self.dc_source_combo.current()
+        if idx is None or idx < 0 or idx >= len(getattr(self, "_dc_sources", [])):
+            return None
+        return self._dc_sources[idx]
+
+    def _gen_desktop_config(self):
+        src = self._dc_current_source()
+        if not src:
+            self._set_dc_text(self.dc_config_text,
+                              "请先在『中转站源』页点『登录读取全部 Key』，或用『刷新源/模型』载入。\n")
+            self.dc_status_var.set("没有可用源")
+            return
+        # 客户端下拉当前是「名称｜说明」，按前缀匹配 CLIENTS 名称
+        label = self.dc_client_var.get()
+        client = dc.CLIENTS[0]
+        for c in dc.CLIENTS:
+            if label.startswith(c[1]):
+                client = c
+                break
+        key = str(src.get("key") or "")
+        model = self.dc_model_var.get().strip()
+        result = dc.build(client[0], key, model, self.dc_base_var.get().strip(),
+                          src.get("name") or "")
+        self._dc_result = result
+
+        # 配置文本（密钥用占位，完整 key 只走「复制 Key」按钮）
+        cfg = result["config"]
+        self._set_dc_text(self.dc_config_text, cfg)
+
+        # 字段 + 步骤 + 注意事项
+        lines = ["【{}｜{}】".format(result["name"], result["protocol"]),
+                 "接口地址：{}".format(result["endpoint"]), ""]
+        lines.append("— 需要填写的字段 —")
+        for name, value, note in result["fields"]:
+            lines.append("• {}\n    {}".format(name, value))
+            if note:
+                lines.append("    （{}）".format(note))
+        lines.append("")
+        lines.append("— 操作步骤 —")
+        for i, step in enumerate(result["steps"], 1):
+            lines.append("{}. {}".format(i, step))
+        if result["notes"]:
+            lines.append("")
+            lines.append("— 注意 —")
+            for note in result["notes"]:
+                lines.append("• " + note)
+        self._set_dc_text(self.dc_info_text, "\n".join(lines))
+        self.dc_status_var.set("已生成「{}」配置（源：{}）".format(
+            result["name"], src.get("name") or "-"))
+        self.log("[DESKTOP] generated {} config for source {} key={}".format(
+            client[0], src.get("name") or "-", apis.mask_key(key)))
+
+    def _set_dc_text(self, widget, text):
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", text or "")
+        widget.configure(state="disabled")
+
+    def _copy_dc_config(self):
+        text = self.dc_config_text.get("1.0", "end").strip()
+        if not text:
+            self.feedback("还没有生成配置", "warn")
+            return
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.feedback("配置已复制到剪贴板", "ok")
+
+    def _copy_dc_key(self):
+        src = self._dc_current_source()
+        if not src or not src.get("key"):
+            self.feedback("没有可复制的 Key", "warn")
+            return
+        self.clipboard_clear()
+        self.clipboard_append(str(src["key"]))
+        self.feedback("Key 已复制（只粘到本机客户端，勿外传/提交）", "warn")
+
+    def _open_dc_doc(self):
+        result = getattr(self, "_dc_result", None)
+        url = result.get("doc") if result else dc.CLIENTS[0][4]
+        try:
+            import webbrowser
+            webbrowser.open(url)
+            self.feedback("已打开官方教程：{}".format(result["name"] if result else "Codex CLI"))
+        except Exception as exc:
+            self.feedback("打开浏览器失败：{}".format(str(exc)[:100]), "err")
 
     def _render_recommend(self):
         """模型推荐页：每平台 性能/性价比/综合 三个。"""
