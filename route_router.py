@@ -52,24 +52,53 @@ def load_models():
         return json.load(f)
 
 
+# WorkBuddy 列表排序：仅这一个置顶，其余按「家族 → 等级 → 版本（新的在前）」排列
+_MODEL_PINNED = "gpt-6.3-astra"
+_FAMILY_ORDER = {"gpt": 0, "claude": 1, "deepseek": 2, "grok": 3, "glm": 4, "kimi": 5, "codex": 6}
+_GPT_TIERS = {"astra": 0, "sol": 1, "terra": 2}
+_CLAUDE_TIERS = {"fable": 0, "opus": 1, "sonnet": 2, "haiku": 3}
+
+
 def _model_front_rank(model):
-    """WorkBuddy 列表排序：Astra 系列置顶，版本号越高越靠前；其余保持原顺序。"""
-    mid = str(model.get("id") or "").lower()
-    if "astra" not in mid:
-        return (1, 0)
-    m = re.search(r"(\d+(?:\.\d+)*)", mid)
-    rank = 0
+    """WorkBuddy 列表排序。
+
+    只有 gpt-6.3-astra 固定在最前；其余按家族（gpt→claude→deepseek→grok→glm→kimi→codex）
+    分组，家族内按等级（GPT：astra→sol→terra；Claude：fable→opus→sonnet→haiku）分组，
+    同一等级内版本号越高越靠前（最强在前）。未识别的模型排各家族之后、保持原相对顺序。
+    """
+    mid = str(model.get("id") or "").strip().lower()
+    if mid == _MODEL_PINNED:
+        return (0, 0, 0, (0, 0, 0), 0)
+
+    fam, tier, ver = "other", "", ()
+    m = re.match(r"^gpt[-_ ]?v?(\d+(?:[.\-]\d+)*)(?:[-_ ]+([a-z]+))?", mid)
     if m:
-        for i, part in enumerate(m.group(1).split(".")[:3]):
-            try:
-                rank += int(part) * (100 ** (2 - i))
-            except ValueError:
-                pass
-    return (0, -rank)
+        fam = "gpt"
+        ver = tuple(int(x) for x in re.split(r"[.\-]", m.group(1)) if x.isdigit())
+        tier = (m.group(2) or "").lower()
+    else:
+        m = re.match(r"^(?:claude[-_ ]*)?(fable|opus|sonnet|haiku)[-_ ]?(\d+(?:[.\-]\d+)*)", mid)
+        if m:
+            fam = "claude"
+            tier = m.group(1)
+            ver = tuple(int(x) for x in re.split(r"[.\-]", m.group(2)) if x.isdigit())
+        else:
+            for f in ("deepseek", "grok", "glm", "kimi", "codex"):
+                if mid.startswith(f):
+                    fam = f
+                    mv = re.search(r"(\d+(?:[.\-]\d+)*)", mid)
+                    if mv:
+                        ver = tuple(int(x) for x in re.split(r"[.\-]", mv.group(1)) if x.isdigit())
+                    break
+
+    tiers = _GPT_TIERS if fam == "gpt" else (_CLAUDE_TIERS if fam == "claude" else {})
+    tier_rank = tiers.get(tier, len(tiers) + 1 if tiers else 0)
+    v3 = (tuple(ver[:3]) + (0, 0, 0))[:3]
+    return (1, _FAMILY_ORDER.get(fam, 99), tier_rank, tuple(-x for x in v3), 0)
 
 
 def save_models(models):
-    """原子写回，先备份一份带时间戳；Astra 新一代排在最前。"""
+    """原子写回，先备份一份带时间戳；仅 gpt-6.3-astra 置顶，同级最强在前。"""
     models = sorted(models, key=_model_front_rank)
     bak = MODELS + ".bak." + datetime.now().strftime("%Y%m%d_%H%M%S")
     shutil.copy2(MODELS, bak)
