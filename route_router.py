@@ -52,8 +52,25 @@ def load_models():
         return json.load(f)
 
 
+def _model_front_rank(model):
+    """WorkBuddy 列表排序：Astra 系列置顶，版本号越高越靠前；其余保持原顺序。"""
+    mid = str(model.get("id") or "").lower()
+    if "astra" not in mid:
+        return (1, 0)
+    m = re.search(r"(\d+(?:\.\d+)*)", mid)
+    rank = 0
+    if m:
+        for i, part in enumerate(m.group(1).split(".")[:3]):
+            try:
+                rank += int(part) * (100 ** (2 - i))
+            except ValueError:
+                pass
+    return (0, -rank)
+
+
 def save_models(models):
-    """原子写回，先备份一份带时间戳。"""
+    """原子写回，先备份一份带时间戳；Astra 新一代排在最前。"""
+    models = sorted(models, key=_model_front_rank)
     bak = MODELS + ".bak." + datetime.now().strftime("%Y%m%d_%H%M%S")
     shutil.copy2(MODELS, bak)
     tmp = MODELS + ".tmp"
