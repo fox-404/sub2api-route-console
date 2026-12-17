@@ -1082,6 +1082,8 @@ class App:
             return
         degr_mine = 0
         degr_all = 0
+        # "在用"= 已配置进 models.json 的模型；渠道行按模型 id 判定，排在列表前面
+        in_use_ids = {str(m.get("id") or "") for m in (getattr(self, "models", None) or [])}
         rows = []
         for key, result in (self.data.get("sites") or {}).items():
             sname = self.site_by_key.get(key, {}).get("name", key)
@@ -1109,14 +1111,16 @@ class App:
                     tag = "degr_now" if degr_now else "degr_recent"
                 else:
                     degr_text = "-"
+                model = row.get("model") or "-"
                 values = (
-                    sname, mygroup, row.get("platform") or "-", row.get("model") or "-",
+                    sname, mygroup, row.get("platform") or "-", model,
                     cc.pct(row.get("success")), cc.health_label(health), degr_text)
                 blob = " ".join(str(x) for x in (
                     sname, mygroup, row.get("group_name") or "",
-                    row.get("platform") or "", row.get("model") or "")).lower()
+                    row.get("platform") or "", model)).lower()
                 rows.append({"values": values, "tag": tag, "label": label,
-                             "mine": bool(g), "degr": bool(degr_now or degr_n), "blob": blob})
+                             "mine": bool(g), "degr": bool(degr_now or degr_n), "blob": blob,
+                             "in_use": model in in_use_ids})
 
         # 下拉选项随检测结果更新；若原选中项已消失则回退到「全部」
         names = sorted({r["label"] for r in rows if r["label"] != "-"})
@@ -1129,6 +1133,9 @@ class App:
         sel = self.ch_filter_var.get() if hasattr(self, "ch_filter_var") else "全部"
         kw = (self.ch_search_var.get() if hasattr(self, "ch_search_var") else "").strip().lower()
         only_degr = bool(self.ch_only_degr_var.get()) if hasattr(self, "ch_only_degr_var") else False
+
+        # 排序：在用模型(models.json 已配置)优先 → 其中"我的分组"再优先 → 其余保持原顺序
+        rows.sort(key=lambda r: (not r.get("in_use"), not r.get("mine")))
 
         shown = 0
         for r in rows:
@@ -1143,8 +1150,9 @@ class App:
             self.ch.insert("", "end", values=r["values"], tags=(r["tag"],))
             shown += 1
         if hasattr(self, "ch_lf"):
-            self.ch_lf.configure(text="渠道状态 · 显示 {}/{} · 我的 {} · 降级提醒 我的 {} / 全部 {}".format(
-                shown, len(rows), sum(1 for r in rows if r["mine"]), degr_mine, degr_all))
+            n_use = sum(1 for r in rows if r.get("in_use"))
+            self.ch_lf.configure(text="渠道状态(在用优先) · 显示 {}/{} · 在用 {} · 我的 {} · 降级提醒 我的 {} / 全部 {}".format(
+                shown, len(rows), n_use, sum(1 for r in rows if r["mine"]), degr_mine, degr_all))
         self._autofit_tree(self.ch)
 
     def _clear_channel_filter(self):
