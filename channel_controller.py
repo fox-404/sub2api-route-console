@@ -52,6 +52,7 @@ import usage_cost as ucost
 import model_cost_check as mcc
 import api_sources as apis
 import desktop_clients as dc
+import benchlm as blm
 
 MODELS = paths.models_path()
 CFG = paths.cfg_path("route_config.json")
@@ -477,7 +478,7 @@ class App:
         nb.add(tab4, text="模型推荐")
         tab4.columnconfigure(0, weight=1)
         tab4.rowconfigure(0, weight=1)
-        rw = ttk.LabelFrame(tab4, text="每组推荐三个（能力=AA智能指数/ECI/Ramp/任务偏好榜/agent 任务分；通用Arena盲测偏好已剔除；口径见 recommend-rules.md）", padding=6)
+        rw = ttk.LabelFrame(tab4, text="每组推荐三个（能力=BenchLM实时综合榜/AA/ECI/Ramp/任务偏好榜/agent；实时榜日更·CC BY-NC 非商用；口径见 recommend-rules.md）", padding=6)
         rw.grid(row=0, column=0, sticky="nsew")
         rcols = ("plat", "label", "model", "ability", "cost", "groups")
         self.rec_tv = ttk.Treeview(rw, columns=rcols, show="headings")
@@ -881,6 +882,20 @@ class App:
         except Exception as exc:
             return {"status": "error", "error": str(exc)[:200]}
 
+    def auto_refresh_benchlm_if_stale(self):
+        """BenchLM 实时能力榜缓存超过 24h 自动抓；失败保留旧缓存，不影响检测。"""
+        try:
+            old = blm.load_json(blm.CACHE, {})
+            if not blm.is_stale(old):
+                return {"status": "skip", "count": old.get("count") or len(old.get("models") or {})}
+            doc, status = blm.refresh(force=False)
+            if status == "error":
+                return {"status": "error", "error": status.split(":", 1)[-1]}
+            return {"status": "ok", "count": doc.get("count") or len(doc.get("models") or {}),
+                    "source_updated": doc.get("source_updated")}
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)[:200]}
+
     def _apply_price_doc(self, doc):
         self.price_doc = doc
         self._rebuild_price_rows()
@@ -894,12 +909,23 @@ class App:
         self.feedback("价格刷新中：登录两站抓模型广场官方价…")
 
         def job():
-            return mp.fetch()
+            doc = mp.fetch()
+            bdoc, bstat = blm.refresh(force=True)
+            return doc, bdoc, bstat
 
-        def done(doc):
+        def done(result):
+            doc, bdoc, bstat = result
             self._apply_price_doc(doc)
             n = len(doc.get("prices") or {})
-            self.feedback("价格已刷新：{} 个模型官方价，按你的分组倍率折算每千 token".format(n), "ok")
+            extra = ""
+            if bstat in ("ok", "forced"):
+                self._render_recommend()
+                self._draw_chart()
+                extra = "，BenchLM 实时榜已更新 {} 个模型".format(
+                    bdoc.get("count") or len(bdoc.get("models") or {}))
+            elif str(bstat).startswith("error"):
+                extra = "，BenchLM 榜刷新失败（保留旧缓存）"
+            self.feedback("价格已刷新：{} 个模型官方价，按你的分组倍率折算每千 token{}".format(n, extra), "ok")
 
         self._run_bg(job, done, "价格刷新失败")
 
@@ -915,6 +941,8 @@ class App:
                 data = cc.check_all()
                 # 模型广场价格缓存超过 24h 自动刷新；失败不影响渠道检测
                 data["_price_fetch"] = self.auto_refresh_prices_if_stale()
+                # BenchLM 实时能力榜超过 24h 自动刷新；失败保留旧缓存，不影响渠道检测
+                data["_benchlm_fetch"] = self.auto_refresh_benchlm_if_stale()
                 # /usage 明细缓存过期时自动抓取，供「实际计费比价」页使用；失败不影响渠道检测
                 data["_usage_fetch"] = self.auto_fetch_usage_if_stale()
                 # 默认中转站源只读探测（GET /models），结果给「中转站源」页显示
@@ -955,6 +983,16 @@ class App:
             elif pf.get("status") == "error":
                 self.msgq.put(("log", "[{}] 价格自动刷新失败：{}".format(
                     datetime.now().strftime("%H:%M:%S"), pf.get("error"))))
+            bf = data.get("_benchlm_fetch") or {}
+            if bf.get("status") == "ok":
+                self._render_recommend()
+                self._draw_chart()
+                self.msgq.put(("log", "[{}] BenchLM 实时榜已更新：{} 个模型（来源 {}）".format(
+                    datetime.now().strftime("%H:%M:%S"), bf.get("count"),
+                    bf.get("source_updated") or "-")))
+            elif bf.get("status") == "error":
+                self.msgq.put(("log", "[{}] BenchLM 实时榜刷新失败（保留旧缓存）：{}".format(
+                    datetime.now().strftime("%H:%M:%S"), bf.get("error"))))
             uf = data.get("_usage_fetch") or {}
             if uf.get("status") == "ok":
                 self.msgq.put(("usage", uf))
@@ -1682,8 +1720,8 @@ class App:
                 gs = sorted({g["name"] for g in p["groups"]})
                 rate = "" if p.get("rate") is None else " ×{}".format(p["rate"])
                 obj = "" if p.get("objective") is None else " 旧客观{:.1f}".format(p["objective"])
-                tag = {"aa_intelligence_v5": "AA", "eci": "ECI", "ramp_swe_v2": "Ramp",
-                       "webdev_arena": "WebDev", "design_arena": "Design",
+                tag = {"benchlm": "BenchLM", "aa_intelligence_v5": "AA", "eci": "ECI",
+                       "ramp_swe_v2": "Ramp", "webdev_arena": "WebDev", "design_arena": "Design",
                        "image2html_arena": "I2H", "agent": "agent", "arena": "偏好"}.get(p.get("ability_kind"), "能力")
                 inh = " ←沿用{}".format(p["inherited_from"]) if p.get("inherited_from") else ""
                 detail = "{}{:.1f}{}{} | {}{}".format(tag, p["ability"], obj, inh, "、".join(gs[:4]), rate)

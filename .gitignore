@@ -22,6 +22,7 @@ ability_*.json
 arena_scores.json
 objective_scores.json
 data_sources.json
+benchlm_scores.json
 
 # 日志 / 报告
 *.log

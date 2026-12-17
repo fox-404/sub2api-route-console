@@ -158,6 +158,7 @@ SOURCES_FILE = os.path.join(BASE, "data_sources.json")
 
 # 内置全部可用榜（key → (显示名, 量纲, 取分位置)）。enabled/优先级由 data_sources.json 决定。
 _ALL_BOARDS = {
+    "benchlm":         ("BenchLM 实时综合榜", "客观综合 0-100（日更·CC BY-NC）", "benchlm_scores.json"),
     "aa_intelligence_v5": ("AA 智能指数 v5", "综合9评测 0-65", "ability_objective.json"),
     "eci":             ("Epoch AI ECI", "综合难度分 150-170", "ability_objective.json"),
     "ramp_swe_v2":     ("Ramp SWE-Bench v2", "代码 pass@1 0-1", "ability_objective.json"),
@@ -218,6 +219,9 @@ KIND_RANK = load_sources()[2]
 
 def board_scores(key):
     """取某个榜的 canon名 → {score, source, detail, kind}。支持 ability_table 的 agent/arena。"""
+    if key == "benchlm":
+        import benchlm
+        return benchlm.load_scores()
     if key in ("agent", "arena"):
         field = "agent_score" if key == "agent" else "arena_score"
         label = _ALL_BOARDS[key][0]
@@ -433,8 +437,9 @@ def recommend(scored):
 def fmt(s):
     r = "" if s["rate"] is None else "×{}".format(s["rate"])
     obj = "" if s.get("objective") is None else " 旧客观{:.1f}".format(s["objective"])
-    tag = {"aa_intelligence_v5": "AA", "eci": "ECI", "ramp_swe_v2": "Ramp", "webdev_arena": "WebDev",
-           "design_arena": "Design", "image2html_arena": "I2H", "agent": "agent", "arena": "偏好"}.get(s.get("ability_kind"), "能力")
+    tag = {"benchlm": "BenchLM", "aa_intelligence_v5": "AA", "eci": "ECI", "ramp_swe_v2": "Ramp",
+           "webdev_arena": "WebDev", "design_arena": "Design", "image2html_arena": "I2H",
+           "agent": "agent", "arena": "偏好"}.get(s.get("ability_kind"), "能力")
     inh = " ←沿用{}".format(s["inherited_from"]) if s.get("inherited_from") else ""
     return "{:<26} {}{:<7.1f} 位次{:<6} 你的价${:.5f}/1K {:<6}{}{}".format(
         s["model"][:26], tag, s["ability"], s["relative"], s["actual_k"], r, obj, inh)
