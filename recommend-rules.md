@@ -46,12 +46,19 @@
 
 | 数据 | 文件 | 来源与规模 |
 |---|---|---|
+| **BenchLM 实时综合榜（默认置顶）** | `benchlm_scores.json` | benchlm.ai 日更客观综合 0-100，CC BY-NC 4.0 非商用；24h 缓存，抓取失败保留旧数据 |
 | **能力分（全部在 ability_objective.json）** | AA 智能指数 v5（28 模型，9评测4象限防污染）；ECI（17 模型，综合难度分）；Ramp SWE-Bench v2（16 模型，代码 pass@1）；WebDev/Design/Image→HTML（任务绑定偏好 Elo） |
 | agent 能力分 | `ability_table.json` | 17nas 开放 API，agent_score = arena.ai 智能体榜任务成功率%，60/104 有分 |
 | 旧客观分（覆盖低） | `objective_scores.json` | AIMap，MMLU-Pro/SWE-bench，新模型基本无分，仅作历史交叉验证 |
 | ~~通用 LMArena 偏好分~~ | ~~arena_scores.json / ability_table.json 的 arena_score~~ | **用户明确不要，已剔除，不读入不展示** |
 | 官方单价 | `_plaza_full.json` | 两站 `GET /api/v1/model-plaza` 的 `pricing.input_price/output_price` |
 | 你的倍率 | `route_config.json` | 你配置的 `platforms[].rate`，匹配 models.json 当前 apiKey |
+
+### 新模型未上榜时的代际估算（2026-12-17）
+
+- 权威榜查不到、且同系列上一代有分时：**沿用上一代分数 × (1 + 每代加成% × 代差)**，默认每代 +5%，最多计 5 代；配置在 `data_sources.json` 的 `new_generation_bonus_pct`，也可在「数据源设置」页 0~30% 调整。
+- 例：上一代 BenchLM 91.4 → 下一代估算 95.97（+5%）；跨两代 100.54（+10%）。界面统一标注 `+X%估算`，不写回榜单文件；榜单收录后自动改用真实分。
+- 找不到任何上一代分数就**不编分、不参与推荐**；同分同价时版本号更大者优先。
 
 ## 三类推荐（均用客观能力分，分榜隔离）
 
