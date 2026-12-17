@@ -1685,7 +1685,8 @@ class App:
                 tag = {"aa_intelligence_v5": "AA", "eci": "ECI", "ramp_swe_v2": "Ramp",
                        "webdev_arena": "WebDev", "design_arena": "Design",
                        "image2html_arena": "I2H", "agent": "agent", "arena": "偏好"}.get(p.get("ability_kind"), "能力")
-                detail = "{}{:.1f}{} | {}{}".format(tag, p["ability"], obj, "、".join(gs[:4]), rate)
+                inh = " ←沿用{}".format(p["inherited_from"]) if p.get("inherited_from") else ""
+                detail = "{}{:.1f}{}{} | {}{}".format(tag, p["ability"], obj, inh, "、".join(gs[:4]), rate)
                 self.rec_tv.insert("", "end", values=(
                     plat, p["label"], p["model"], "位次{:.0f}".format(p["relative"]),
                     "${:.5f}".format(p["actual_k"]), detail),

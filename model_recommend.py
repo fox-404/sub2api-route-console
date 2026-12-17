@@ -44,6 +44,48 @@ def canon(s):
     return re.sub(r"[^a-z0-9]", "", s)
 
 
+def version_tuple(name):
+    """模型名里的版本号（同系列新版优先）：gpt-6.3-astra → (6, 3)。"""
+    m = re.search(r"(\d+(?:\.\d+)*)", str(name or ""))
+    return tuple(int(x) for x in m.group(1).split(".")) if m else ()
+
+
+def prev_series_names(name):
+    """同系列上一代候选：gpt-6.3-astra → gpt-6.2-astra … gpt-6-astra。"""
+    m = re.match(r"^(.*?)(\d+(?:\.\d+)*)(.*)$", str(name or ""))
+    if not m:
+        return []
+    prefix, ver, suffix = m.group(1), m.group(2), m.group(3)
+    parts = [int(x) for x in ver.split(".")]
+    out = []
+    while parts[-1] > 0:
+        parts[-1] -= 1
+        out.append("{}{}{}".format(prefix, ".".join(map(str, parts)), suffix))
+    if len(parts) > 1:
+        out.append("{}{}{}".format(prefix, ".".join(map(str, parts[:-1])), suffix))
+    return out
+
+
+def inherited_score(name, abidx, aidx):
+    """新模型尚未被权威榜收录时，沿用同系列上一代分数并显式标注来源。
+    只做展示/排序兜底，绝不改写榜单数据文件；找不到上一代就不编造分数。"""
+    for prev in prev_series_names(name):
+        rec = abidx.get(canon(prev))
+        if rec:
+            out = dict(rec)
+            out["inherited_from"] = prev
+            out["detail"] = "{}（沿用{}，新模型未上榜）".format(rec.get("detail"), prev)
+            return out, prev
+        a = aidx.get(canon(prev))
+        if a and a.get("agent") is not None:
+            out = {"score": float(a["agent"]), "source": "arena.ai agent榜", "kind": "agent",
+                   "detail": "arena.ai 智能体任务成功率 {}%（沿用{}，新模型未上榜）".format(
+                       a["agent"], prev),
+                   "inherited_from": prev}
+            return out, prev
+    return None, None
+
+
 def load_json(path, default):
     try:
         with open(path, encoding="utf-8") as f:
@@ -297,8 +339,17 @@ def build(rows, cfg=None, board=None):
             score_type, score_name, score_detail, source = (
                 "agent", a["model"], "arena.ai 智能体任务成功率 {}%".format(agent), "arena.ai agent榜")
         else:
-            # 无任何客观/agent 能力分 → 不参与推荐（通用 Arena 偏好分已剔除，用户明确不要）
-            continue
+            # 权威榜尚未收录的新模型（如 gpt-6.3-astra）：沿用同系列上一代分数并显式标注，
+            # 避免"无分"被整个踢出推荐、让同价位旧版一直占位。不改写任何榜单数据。
+            inh, from_name = inherited_score(e["model"], abidx, aidx)
+            if not inh:
+                continue  # 无同系列可继承；通用 Arena 偏好分已剔除（用户明确不要）
+            ab = inh
+            ability = float(inh["score"])
+            score_type = "objective" if inh.get("kind") != "agent" else "agent"
+            score_name, score_detail, source = from_name, inh["detail"], inh["source"]
+            if score_type == "agent":
+                agent = ability
         objective = float(obj["objective_avg"]) if obj and obj.get("objective_avg") is not None else None
         official_k = (float(e["in"]) + float(e["out"])) / 2 * 1000  # 官方美元/1K
         rate = user_rate(cfg, e["model"], e.get("groups"))
@@ -308,6 +359,7 @@ def build(rows, cfg=None, board=None):
                        "score_name": score_name, "score_detail": score_detail,
                        "source": source, "objective": objective, "agent": agent,
                        "ability_kind": ab.get("kind") if ab else "agent",
+                       "inherited_from": ab.get("inherited_from") if ab else None,
                        "official_k": official_k,
                        "rate": rate, "actual_k": actual_k,
                        "value": ability / actual_k if actual_k > 0 else 0,
@@ -342,10 +394,20 @@ def recommend(scored):
                         key=lambda k: rank.get(k, 99))
         rows = [s for s in rows if s.get("ability_kind", "agent") == best_kind]
 
-        perf = max(rows, key=lambda s: (s["relative"], s["ability"]))
+        # 新版沿用旧版分数时，旧版不再单独占位推荐（同分同价，留新版即可），
+        # 否则 gpt-6.2-astra 会一直顶在推荐位、gpt-6.3-astra 永远排在后面。
+        inherited_from = {canon(s["inherited_from"]) for s in rows if s.get("inherited_from")}
+        if inherited_from:
+            rows = [s for s in rows if canon(s["model"]) not in inherited_from]
+        if not rows:
+            continue
+
+        # 同分同价时版本号更大者优先（gpt-6.3-astra 优先于 gpt-6.2-astra）
+        vk = lambda s: version_tuple(s["model"])
+        perf = max(rows, key=lambda s: (s["relative"], s["ability"], vk(s)))
         # 性价比：同榜内 ability 量纲一致，直接按 能力/价 排（不用相对位次筛选——
         # 榜内只有2-3个模型时位次是0/50/100，≥70 筛不到，会错选最便宜的弱模型）
-        value = max(rows, key=lambda s: s["value"])
+        value = max(rows, key=lambda s: (s["value"], vk(s)))
         # 综合：能力百分位 + 便宜度（对数尺度）各半
         import math
         lc = [math.log10(max(s["actual_k"], 1e-9)) for s in rows]
@@ -355,12 +417,12 @@ def recommend(scored):
             return 1 - (c - lo) / (hi - lo) if hi > lo else 0.5
         def comp(s):
             return 0.6 * (s["relative"] / 100.0) + 0.4 * cheap(s)
-        overall = max(rows, key=comp)
+        overall = max(rows, key=lambda s: (comp(s), vk(s)))
 
         picks, seen = [], set()
         for label, s in (("性能优先", perf), ("性价比", value), ("综合", overall)):
             if canon(s["model"]) in seen:
-                s = next((x for x in sorted(rows, key=comp, reverse=True)
+                s = next((x for x in sorted(rows, key=lambda x: (comp(x), vk(x)), reverse=True)
                           if canon(x["model"]) not in seen), s)
             seen.add(canon(s["model"]))
             picks.append({"label": label, **s})
@@ -373,8 +435,9 @@ def fmt(s):
     obj = "" if s.get("objective") is None else " 旧客观{:.1f}".format(s["objective"])
     tag = {"aa_intelligence_v5": "AA", "eci": "ECI", "ramp_swe_v2": "Ramp", "webdev_arena": "WebDev",
            "design_arena": "Design", "image2html_arena": "I2H", "agent": "agent", "arena": "偏好"}.get(s.get("ability_kind"), "能力")
-    return "{:<26} {}{:<7.1f} 位次{:<6} 你的价${:.5f}/1K {:<6}{}".format(
-        s["model"][:26], tag, s["ability"], s["relative"], s["actual_k"], r, obj)
+    inh = " ←沿用{}".format(s["inherited_from"]) if s.get("inherited_from") else ""
+    return "{:<26} {}{:<7.1f} 位次{:<6} 你的价${:.5f}/1K {:<6}{}{}".format(
+        s["model"][:26], tag, s["ability"], s["relative"], s["actual_k"], r, obj, inh)
 
 
 def show():
