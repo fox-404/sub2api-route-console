@@ -13,7 +13,8 @@
   性价比   = 主榜内 ability / 你实际每 1K 付费（能力每美元）
   综合     = 0.6×本榜内位次 + 0.4×便宜度（价格 log 尺度）
 
-无能力分的模型不编分、不参与推荐。
+无能力分的模型：沿用同系列上一代分数，并按代差加一个可配置百分比（默认每代 +5%，
+在『数据源设置』页调整），显式标注为估算分；榜单有真实数据后立即改用真实分。
 
 用法：
   python model_recommend.py --refresh        # 重抓两站模型广场
@@ -36,6 +37,10 @@ ARENA = os.path.join(BASE, "arena_scores.json")
 CFG = paths.cfg_path("route_config.json")
 ARENA_URL = "https://www.readaitime.com/llm/quality"
 PLAT_ORDER = ["openai", "anthropic", "grok", "deepseek", "zhipu", "gemini"]
+
+# 新模型尚未上榜时的代际加成：每跨一代默认 +5%，最多算 5 代（防止older版本很远时飘太高）。
+DEFAULT_NEW_GEN_BONUS_PCT = 5.0
+MAX_BONUS_GENERATIONS = 5
 
 
 def canon(s):
@@ -66,23 +71,38 @@ def prev_series_names(name):
     return out
 
 
+def _boost_inherited(rec, name, prev, label):
+    """把上一代分数按代差加成，返回带估算标注的副本；不改原始榜单记录。"""
+    base = float(rec["score"])
+    pct = load_options()["new_generation_bonus_pct"]
+    steps = generation_steps(name, prev)
+    bonus_pct = round(pct * steps, 1)
+    out = dict(rec)
+    out["score"] = round(base * (1 + bonus_pct / 100.0), 2)
+    out["base_score"] = base
+    out["bonus_pct"] = bonus_pct
+    out["inherited_from"] = prev
+    out["detail"] = "{}（沿用{} 基础{:.1f}，新模型未上榜 +{}% 新代估算）".format(
+        label, prev, base, bonus_pct)
+    return out
+
+
 def inherited_score(name, abidx, aidx):
-    """新模型尚未被权威榜收录时，沿用同系列上一代分数并显式标注来源。
-    只做展示/排序兜底，绝不改写榜单数据文件；找不到上一代就不编造分数。"""
+    """新模型尚未被权威榜收录时，沿用同系列上一代分数 + 每代可配置百分比加成，
+    并显式标注来源。只做展示/排序兜底，绝不改写榜单数据文件；找不到上一代就不编造分数。"""
     for prev in prev_series_names(name):
         rec = abidx.get(canon(prev))
         if rec:
-            out = dict(rec)
-            out["inherited_from"] = prev
-            out["detail"] = "{}（沿用{}，新模型未上榜）".format(rec.get("detail"), prev)
-            return out, prev
+            return _boost_inherited(rec, name, prev, rec.get("detail") or prev), prev
         a = aidx.get(canon(prev))
         if a and a.get("agent") is not None:
-            out = {"score": float(a["agent"]), "source": "arena.ai agent榜", "kind": "agent",
-                   "detail": "arena.ai 智能体任务成功率 {}%（沿用{}，新模型未上榜）".format(
-                       a["agent"], prev),
-                   "inherited_from": prev}
-            return out, prev
+            base = float(a["agent"])
+            label = "arena.ai 智能体任务成功率 {}%".format(a["agent"])
+            boosted = _boost_inherited({"score": base, "source": "arena.ai agent榜",
+                                        "kind": "agent"}, name, prev)
+            boosted["detail"] = "{}（沿用{} 基础{}，新模型未上榜 +{}% 新代加成）".format(
+                label, prev, a["agent"], boosted["bonus_pct"])
+            return boosted, prev
     return None, None
 
 
@@ -156,6 +176,28 @@ def objective_index():
 
 SOURCES_FILE = os.path.join(BASE, "data_sources.json")
 
+
+def load_options():
+    """数据源页的可配置项：new_generation_bonus_pct = 新模型每跨一代加多少百分比。"""
+    doc = load_json(SOURCES_FILE, {}) or {}
+    try:
+        pct = float(doc.get("new_generation_bonus_pct", DEFAULT_NEW_GEN_BONUS_PCT))
+    except (TypeError, ValueError):
+        pct = DEFAULT_NEW_GEN_BONUS_PCT
+    return {"new_generation_bonus_pct": min(max(pct, 0.0), 30.0)}
+
+
+def generation_steps(name, prev):
+    """两代之间差几代：6.3 vs 6.2 → 1；6.3 vs 6 → 3。最低按 1 代算。"""
+    a, b = version_tuple(name), version_tuple(prev)
+    if not a or not b:
+        return 1
+    n = max(len(a), len(b))
+    a = a + (0,) * (n - len(a))
+    b = b + (0,) * (n - len(b))
+    return max(1, min(MAX_BONUS_GENERATIONS, sum(max(0, x - y) for x, y in zip(a, b))))
+
+
 # 内置全部可用榜（key → (显示名, 量纲, 取分位置)）。enabled/优先级由 data_sources.json 决定。
 _ALL_BOARDS = {
     "benchlm":         ("BenchLM 实时综合榜", "客观综合 0-100（日更·CC BY-NC）", "benchlm_scores.json"),
@@ -197,11 +239,19 @@ def load_sources():
     return srcs, enabled, rank
 
 
-def save_sources(srcs):
-    """保存数据源设置。srcs = [{key,name,unit,enabled}, ...] 顺序即优先级。"""
+def save_sources(srcs, options=None):
+    """保存数据源设置。srcs = [{key,name,unit,enabled}, ...] 顺序即优先级。
+    options 为顶层可选项（如新代加成百分比）；未传时保留磁盘上的旧值。"""
+    old = load_json(SOURCES_FILE, {}) or {}
+    opts = dict(load_options())
+    for k, v in old.items():
+        if k not in ("version", "note", "sources") and k not in opts:
+            opts[k] = v
+    opts.update(options or {})
     doc = {"version": 1,
            "note": "数据源设置：enabled 控制是否参与推荐/出图，列表顺序即优先级。",
            "sources": srcs}
+    doc.update(opts)
     with open(SOURCES_FILE, "w", encoding="utf-8") as f:
         json.dump(doc, f, ensure_ascii=False, indent=2)
     return True
@@ -364,6 +414,8 @@ def build(rows, cfg=None, board=None):
                        "source": source, "objective": objective, "agent": agent,
                        "ability_kind": ab.get("kind") if ab else "agent",
                        "inherited_from": ab.get("inherited_from") if ab else None,
+                       "bonus_pct": ab.get("bonus_pct", 0) if ab else 0,
+                       "base_score": ab.get("base_score") if ab else None,
                        "official_k": official_k,
                        "rate": rate, "actual_k": actual_k,
                        "value": ability / actual_k if actual_k > 0 else 0,
@@ -440,7 +492,8 @@ def fmt(s):
     tag = {"benchlm": "BenchLM", "aa_intelligence_v5": "AA", "eci": "ECI", "ramp_swe_v2": "Ramp",
            "webdev_arena": "WebDev", "design_arena": "Design", "image2html_arena": "I2H",
            "agent": "agent", "arena": "偏好"}.get(s.get("ability_kind"), "能力")
-    inh = " ←沿用{}".format(s["inherited_from"]) if s.get("inherited_from") else ""
+    inh = " ←{}(+{}%估算)".format(
+        s["inherited_from"], s.get("bonus_pct", 0)) if s.get("inherited_from") else ""
     return "{:<26} {}{:<7.1f} 位次{:<6} 你的价${:.5f}/1K {:<6}{}{}".format(
         s["model"][:26], tag, s["ability"], s["relative"], s["actual_k"], r, obj, inh)
 

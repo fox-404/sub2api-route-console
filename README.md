@@ -12,7 +12,7 @@
 - **模型与切换**：列出已接入模型，选目标档位 → 暂存 → 确认推送；支持整组切换、撤销
 - **实测**：批量真实请求测试；也支持粘贴任意 API 地址 + key + 模型单独测试
 - **比价**：每千 token 单价、目标档差价、实际计费单价（基于使用记录）
-- **模型推荐**：按能力榜（AA 智能指数、ECI、Ramp SWE-bench、WebDev/Design 美学榜等）推荐性能/性价比/综合三档，数据源可在「数据源设置」页勾选启用、调优先级
+- **模型推荐**：按能力榜（BenchLM 实时榜、AA 智能指数、ECI、Ramp SWE-bench、WebDev/Design 美学榜等）推荐性能/性价比/综合三档，数据源可在「数据源设置」页勾选启用、调优先级；新模型未上榜时沿用上一代分数并按代差加成（默认每代 +5%，可在该页 0~30% 调整）
 - **能力价格图**：横轴价格、纵轴所选榜内位次，各平台帕累托前沿
 - **日志**：分级日志（INFO/OK/WARN/ERROR/TEST/PUSH），按日轮转，支持筛选/搜索/导出
 
@@ -39,7 +39,8 @@ python channel_controller.py
 | `channel_check.py` | 渠道检测模块 |
 | `route_router.py` | 路由写入模块（备份 + 原子写） |
 | `model_price.py` | 模型广场价格抓取 |
-| `model_recommend.py` | 能力榜推荐与评分 |
+| `model_recommend.py` | 能力榜推荐与评分（含新代估算加成） |
+| `benchlm.py` | BenchLM 实时榜抓取与缓存 |
 | `usage_cost.py` | 实际计费单价统计 |
 | `model_cost_check.py` | 单价核对 |
 | `verify_route_usage.py` | 路由校验 |

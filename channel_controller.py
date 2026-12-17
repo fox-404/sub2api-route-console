@@ -592,6 +592,10 @@ class App:
         ttk.Button(op7, text="全部启用", command=lambda: self._all_sources(True)).pack(side="left", padx=2)
         ttk.Button(op7, text="全部禁用", command=lambda: self._all_sources(False)).pack(side="left", padx=2)
         ttk.Button(op7, text="💾 保存并刷新", command=self._save_sources).pack(side="left", padx=(12, 2))
+        ttk.Label(op7, text="新模型未上榜时每代加成分 (%)").pack(side="left", padx=(16, 2))
+        self.bonus_var = tk.StringVar(value=str(mrec.load_options()["new_generation_bonus_pct"]))
+        ttk.Spinbox(op7, from_=0, to=30, increment=1, width=5,
+                    textvariable=self.bonus_var).pack(side="left", padx=2)
         self.src_status_var = tk.StringVar(value="")
         ttk.Label(op7, textvariable=self.src_status_var, foreground="#8e44ad").pack(side="left", padx=10)
 
@@ -1398,7 +1402,13 @@ class App:
         if n_on == 0:
             self.feedback("至少启用一个数据源", "warn")
             return
-        mrec.save_sources(self._src_list)
+        try:
+            bonus = float(self.bonus_var.get())
+        except (ValueError, AttributeError, TypeError):
+            bonus = mrec.DEFAULT_NEW_GEN_BONUS_PCT
+        bonus = min(max(bonus, 0.0), 30.0)
+        self.bonus_var.set("{:g}".format(bonus))
+        mrec.save_sources(self._src_list, {"new_generation_bonus_pct": bonus})
         # 刷新模块级 BOARDS/KIND_RANK（图表下拉 + 推荐优先级）
         mrec.BOARDS = mrec.active_boards()
         mrec.KIND_RANK = mrec.load_sources()[2]
@@ -1414,8 +1424,10 @@ class App:
             pick = old if old in keys else (keys[0] if keys else "")
             self.chart_board_var.set("{}={}".format(pick, mrec.BOARDS[pick][0]) if pick else "")
         self._draw_chart()
-        self.feedback("数据源已保存：启用 {} 个榜，推荐/图表已刷新".format(n_on), "ok")
-        self.src_status_var.set("已保存 ✔ 启用 {}/{}".format(n_on, len(self._src_list)))
+        self.feedback("数据源已保存：启用 {} 个榜，新代加成 +{:g}%/代，推荐/图表已刷新".format(
+            n_on, bonus), "ok")
+        self.src_status_var.set("已保存 ✔ 启用 {}/{} · 新代+{:g}%/代".format(
+            n_on, len(self._src_list), bonus))
 
     # ------------------------------------------------------------ API 中转站源
     def _render_api_sources(self):
@@ -1723,7 +1735,8 @@ class App:
                 tag = {"benchlm": "BenchLM", "aa_intelligence_v5": "AA", "eci": "ECI",
                        "ramp_swe_v2": "Ramp", "webdev_arena": "WebDev", "design_arena": "Design",
                        "image2html_arena": "I2H", "agent": "agent", "arena": "偏好"}.get(p.get("ability_kind"), "能力")
-                inh = " ←沿用{}".format(p["inherited_from"]) if p.get("inherited_from") else ""
+                inh = " ←{}(+{}%估算)".format(
+                    p["inherited_from"], p.get("bonus_pct", 0)) if p.get("inherited_from") else ""
                 detail = "{}{:.1f}{}{} | {}{}".format(tag, p["ability"], obj, inh, "、".join(gs[:4]), rate)
                 self.rec_tv.insert("", "end", values=(
                     plat, p["label"], p["model"], "位次{:.0f}".format(p["relative"]),
