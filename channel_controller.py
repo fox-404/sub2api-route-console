@@ -2006,11 +2006,7 @@ class App:
         row = self.tv.identify_row(event.y)
         if not row:
             return
-        # 未接入模型只能比价，不能勾选推送
-        v = self.tv.item(row, "values")
-        if len(v) > 3 and v[3] == "未接入":
-            self.feedback("{} 未接入 models.json，仅供比价，不能切换".format(v[1]), "warn")
-            return "break"
+        # 未接入模型也可勾选：推送时会按目标档位新增写入 models.json（接入）
         cur = set(self.tv.selection())
         if row in cur:
             cur.discard(row)
@@ -2025,27 +2021,27 @@ class App:
         self.feedback("已清空选择")
 
     def _selected_ids(self):
+        """已接入 + 未接入都返回：未接入的走『接入写入』，已接入的走『切换』。"""
         ids = []
         for iid in self.tv.selection():
             v = self.tv.item(iid, "values")
-            if len(v) >= 4 and v[3] != "未接入":
+            if len(v) >= 2:
                 ids.append(v[1])
         return ids
 
     def _select_platform(self, plat):
         to_sel = []
-        skipped = 0
+        new_cnt = 0
         for iid in self.tv.get_children():
             v = self.tv.item(iid, "values")
             if v[2] == plat:
-                if len(v) > 3 and v[3] == "未接入":
-                    skipped += 1
-                    continue
                 to_sel.append(iid)
+                if len(v) > 3 and v[3] == "未接入":
+                    new_cnt += 1
         self.tv.selection_set(tuple(to_sel))
-        msg = "全选 {}：已选 {} 个已接入模型".format(plat, len(to_sel))
-        if skipped:
-            msg += "（跳过 {} 个未接入，仅供比价）".format(skipped)
+        msg = "全选 {}：已选 {} 个模型".format(plat, len(to_sel))
+        if new_cnt:
+            msg += "（其中 {} 个未接入，推送时按目标档位新增写入）".format(new_cnt)
         self.feedback(msg)
 
     def _current_platform(self):
@@ -2200,22 +2196,54 @@ class App:
             plat, n, tier.get("group") or tier.get("label"), skipped), "ok" if n else "warn")
 
     def _stage(self, mid, tier):
+        """暂存一个模型的目标变更。已接入→切换 key/url；未接入→按目标档位新增写入。"""
         m = next((x for x in self.models if x.get("id") == mid), None)
-        if not m:
-            return False
-        if (m.get("apiKey") or "") == tier.get("key") and (m.get("url") or "") == tier.get("url"):
-            self.pending.pop(mid, None)
-            return False
-        old = tier_of_key(self.cfg, m.get("apiKey"))
-        self.pending[mid] = {
+        is_new = m is None
+        if not is_new:
+            if (m.get("apiKey") or "") == tier.get("key") and (m.get("url") or "") == tier.get("url"):
+                self.pending.pop(mid, None)
+                return False
+        old = tier_of_key(self.cfg, m.get("apiKey")) if m else None
+        p = {
             "key": tier["key"], "url": tier["url"], "label": tier.get("label"),
             "group": tier.get("group") or tier.get("label"),
             "rate": tier.get("rate"),
-            "from_label": (old or {}).get("label") or "锁定/未登记",
-            "from_group": (old or {}).get("group") or (old or {}).get("label") or "锁定/未登记",
-            "from_key": m.get("apiKey") or "",
+            "from_label": (old or {}).get("label") or ("未接入" if is_new else "锁定/未登记"),
+            "from_group": (old or {}).get("group") or (old or {}).get("label") or ("未接入" if is_new else "锁定/未登记"),
+            "from_key": (m or {}).get("apiKey") or "",
+            "is_new": is_new,
         }
+        if is_new:
+            # 未接入：从价格缓存拿平台/官方价，推送时据此构造完整模型条目
+            meta = (self.price_doc.get("prices") or {}).get(mid) or {}
+            p["new_model"] = self._build_new_model(mid, tier, meta)
+        self.pending[mid] = p
         return True
+
+    def _build_new_model(self, mid, tier, meta):
+        """为未接入模型构造一条完整 models.json 条目：优先复制同平台已有模型的
+        能力字段（reasoning/contextWindow 等），再替换 id/key/url/name。"""
+        tpl = None
+        plat = tier.get("platform") or meta.get("platform")
+        for m in self.models:
+            if platform_of(m, self.cfg) == plat:
+                tpl = m
+                break
+        if tpl:
+            nm = json.loads(json.dumps(tpl))  # 深拷贝，继承能力字段
+        else:
+            nm = {
+                "id": mid, "vendor": "Custom", "url": tier.get("url") or "",
+                "apiKey": tier.get("key") or "", "supportsToolCall": True,
+                "supportsImages": False, "supportsReasoning": False,
+                "useCustomProtocol": False, "maxInputTokens": 1000000,
+            }
+        nm["id"] = mid
+        nm["apiKey"] = tier.get("key") or ""
+        nm["url"] = tier.get("url") or nm.get("url") or ""
+        label = tier.get("label") or ""
+        nm["name"] = "{}（{}）".format(mid, label) if label else mid
+        return nm
 
     def undo_all(self):
         n = len(self.pending)
@@ -2227,7 +2255,9 @@ class App:
     def _render_pending(self):
         self.pv.delete(*self.pv.get_children())
         for mid, p in self.pending.items():
-            note = "key {} → {}".format(mask(p.get("from_key") or ""), mask(p.get("key")))
+            note = ("新接入 key {}（写入 models.json）".format(mask(p.get("key")))
+                    if p.get("is_new") else
+                    "key {} → {}".format(mask(p.get("from_key") or ""), mask(p.get("key"))))
             # 目标单价：该模型官方价 × 目标档位倍率
             pr = (self.price_doc.get("prices") or {}).get(mid) or {}
             rate = p.get("rate")
@@ -2346,24 +2376,37 @@ class App:
             self.log("没有待推送变更")
             return
         # 主动点击才弹确认框（区别于旧的异常提醒弹窗）：确认即写盘
-        preview = "\n".join("  {}：{} → {}".format(
-            mid, p.get("from_group") or p.get("from_label"), p.get("group") or p.get("label"))
+        preview = "\n".join("  {}：{}{} → {}".format(
+            mid, "新接入" if p.get("is_new") else (p.get("from_group") or p.get("from_label")),
+            "（未接入→接入）" if p.get("is_new") else "",
+            p.get("group") or p.get("label"))
             for mid, p in list(self.pending.items())[:15])
         if len(self.pending) > 15:
             preview += "\n  … 另有 {} 项".format(len(self.pending) - 15)
+        n_add = sum(1 for p in self.pending.values() if p.get("is_new"))
         ok = messagebox.askyesno(
             "确认推送到 WorkBuddy",
-            "即将推送 {} 个模型到 models.json（写回前自动备份原文件）：\n\n{}\n\n确认继续？".format(
-                len(self.pending), preview), parent=self.root)
+            "即将推送 {} 个模型到 models.json（写回前自动备份原文件；其中新接入 {} 个）：\n\n{}\n\n确认继续？".format(
+                len(self.pending), n_add, preview), parent=self.root)
         if not ok:
             self.feedback("已取消推送（未写盘）", "warn")
             return
 
         new_models = json.loads(json.dumps(self.models))  # 深拷贝
         changed = []
-        for m in new_models:
-            p = self.pending.get(m.get("id"))
-            if not p:
+        added = []
+        by_id = {m.get("id"): m for m in new_models}
+        for mid, p in list(self.pending.items()):
+            if p.get("is_new"):
+                # 未接入：按目标档位新增一条完整模型配置（接入）
+                nm = p.get("new_model") or self._build_new_model(mid, p, {})
+                if mid not in by_id:
+                    new_models.append(nm)
+                    by_id[mid] = nm
+                    added.append(mid)
+                continue
+            m = by_id.get(mid)
+            if not m:
                 continue
             m["apiKey"] = p["key"]
             m["url"] = p["url"]
@@ -2371,7 +2414,7 @@ class App:
             if new_name == m.get("name"):
                 new_name = "{}（{}）".format(m.get("name") or m.get("id"), p["label"])
             m["name"] = new_name
-            changed.append(m.get("id"))
+            changed.append(mid)
 
         try:
             # route_router.save_models 内部先备份带时间戳、再原子写回，这里不重复备份
@@ -2386,13 +2429,21 @@ class App:
                         p.get("group") or p.get("label"),
                         mask(p.get("from_key")), mask(p.get("key")), p.get("url")),
                         "PUSH")
+            for mid in added:
+                p = self.pending.get(mid) or {}
+                self.log("ADD  {} : 未接入 → {} | key {} | url {}".format(
+                    mid, p.get("group") or p.get("label"),
+                    mask(p.get("key")), p.get("url")), "PUSH")
             self.log("PUSH 备份文件：{}".format(bak), "PUSH")
             self.pending.clear()
             self._render_prices()  # 倍率变了，价格表单价跟着重算
             self._render_models()
             self._render_pending()
-            self.feedback("已推送 {} 个模型到 models.json（备份 {}）".format(
-                len(changed), bak), "ok")
+            self._refresh_dc_options()  # 桌面端切换的源/模型下拉同步新接入项
+            msg = "已推送 {} 个模型到 models.json".format(len(changed) + len(added))
+            if added:
+                msg += "（新接入 {} 个：{}）".format(len(added), "、".join(added[:4]))
+            self.feedback("{}（备份 {}）".format(msg, bak), "ok")
         except Exception as exc:
             self.feedback("推送失败：{}".format(exc), "err")
             self.log(traceback.format_exc(limit=2), "ERROR")
