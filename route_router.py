@@ -52,8 +52,9 @@ def load_models():
         return json.load(f)
 
 
-# WorkBuddy 列表排序：仅这一个置顶，其余按「家族 → 等级 → 版本（新的在前）」排列
-_MODEL_PINNED = "gpt-6.3-astra"
+# WorkBuddy 列表排序：每个等级「当前可用的最强型号」依次置顶，其余按「家族 → 等级 → 版本（新的在前）」排列
+# 顺序即 astro → 6.2sol → 6.1terra，其余老版本一律排在这三个之后
+_MODEL_FRONT = ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra")
 _FAMILY_ORDER = {"gpt": 0, "claude": 1, "deepseek": 2, "grok": 3, "glm": 4, "kimi": 5, "codex": 6}
 _GPT_TIERS = {"astra": 0, "sol": 1, "terra": 2}
 _CLAUDE_TIERS = {"fable": 0, "opus": 1, "sonnet": 2, "haiku": 3}
@@ -62,13 +63,14 @@ _CLAUDE_TIERS = {"fable": 0, "opus": 1, "sonnet": 2, "haiku": 3}
 def _model_front_rank(model):
     """WorkBuddy 列表排序。
 
-    只有 gpt-6.3-astra 固定在最前；其余按家族（gpt→claude→deepseek→grok→glm→kimi→codex）
+    先把「当前可用的最强型号」依次置顶：gpt-6.3-astra → gpt-6.2-sol → gpt-6.1-terra。
+    其余一律排在这三个之后，再按家族（gpt→claude→deepseek→grok→glm→kimi→codex）
     分组，家族内按等级（GPT：astra→sol→terra；Claude：fable→opus→sonnet→haiku）分组，
-    同一等级内版本号越高越靠前（最强在前）。未识别的模型排各家族之后、保持原相对顺序。
+    同一等级内版本号越高越靠前（新在前、老在后）。未识别模型排各家族之后。
     """
     mid = str(model.get("id") or "").strip().lower()
-    if mid == _MODEL_PINNED:
-        return (0, 0, 0, (0, 0, 0), 0)
+    if mid in _MODEL_FRONT:
+        return (0, _MODEL_FRONT.index(mid), 0, (0, 0, 0), 0)
 
     fam, tier, ver = "other", "", ()
     m = re.match(r"^gpt[-_ ]?v?(\d+(?:[.\-]\d+)*)(?:[-_ ]+([a-z]+))?", mid)
@@ -98,7 +100,7 @@ def _model_front_rank(model):
 
 
 def save_models(models):
-    """原子写回，先备份一份带时间戳；仅 gpt-6.3-astra 置顶，同级最强在前。"""
+    """原子写回，先备份一份带时间戳；6.3astra→6.2sol→6.1terra 置顶，其余老版本在后。"""
     models = sorted(models, key=_model_front_rank)
     bak = MODELS + ".bak." + datetime.now().strftime("%Y%m%d_%H%M%S")
     shutil.copy2(MODELS, bak)
