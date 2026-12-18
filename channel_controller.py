@@ -667,12 +667,12 @@ class App:
         ttk.Button(ef8, text="💾 保存源", command=self._save_api_source).grid(row=2, column=6, sticky="w")
         ef8.columnconfigure(1, weight=1)
 
-        # ===== Tab 9：桌面端切换（按源 key + 模型生成各桌面端配置，不写客户端文件）
+        # ===== Tab 9：桌面端切换（按源 key + 模型一键写入客户端；Codex 支持落盘，其余生成配置供复制）
         tab9 = ttk.Frame(nb)
         nb.add(tab9, text="桌面端切换")
         tab9.columnconfigure(0, weight=1)
         tab9.rowconfigure(2, weight=1)
-        ttk.Label(tab9, text="选一个中转站源(Key) + 模型，生成各桌面客户端的连接配置；只生成文本供复制，不改客户端文件、不写环境变量。",
+        ttk.Label(tab9, text="选中转站源(Key) + 模型 → 点『一键切换』直接写入 Codex 配置与环境变量（自动备份，重启客户端生效）；其他客户端生成配置供复制。",
                   foreground="#1a5490").grid(row=0, column=0, sticky="w", padx=6, pady=(6, 2))
 
         sel9 = ttk.LabelFrame(tab9, text="选择：客户端 / 源 / 模型", padding=6)
@@ -725,6 +725,7 @@ class App:
 
         op9 = ttk.Frame(tab9, padding=(6, 2))
         op9.grid(row=3, column=0, sticky="ew")
+        ttk.Button(op9, text="⚡ 一键切换（写入客户端）", command=self._one_click_apply).pack(side="left", padx=2)
         ttk.Button(op9, text="📋 复制配置", command=self._copy_dc_config).pack(side="left", padx=2)
         ttk.Button(op9, text="🔑 复制 Key", command=self._copy_dc_key).pack(side="left", padx=2)
         ttk.Button(op9, text="📖 打开教程", command=self._open_dc_doc).pack(side="left", padx=2)
@@ -1716,6 +1717,68 @@ class App:
         self.clipboard_clear()
         self.clipboard_append(str(src["key"]))
         self.feedback("Key 已复制（只粘到本机客户端，勿外传/提交）", "warn")
+
+    def _one_click_apply(self):
+        """一键切换：Codex 真正写入 config.toml + 用户环境变量（自动备份；重启客户端生效）。"""
+        src = self._dc_current_source()
+        if not src or not src.get("key"):
+            self.feedback("请先在『源(Key)』下拉选一个中转站源", "warn")
+            return
+        label = self.dc_client_var.get()
+        client = dc.CLIENTS[0]
+        for c in dc.CLIENTS:
+            if label.startswith(c[1]):
+                client = c
+                break
+        cid = client[0]
+        if cid not in ("codex_cli", "codex_desktop"):
+            self.feedback("『{}』无可靠的本机一键写入路径，请用『复制配置』+『复制 Key』手动填写".format(client[1]), "warn")
+            return
+        model = self.dc_model_var.get().strip()
+        if not model:
+            self.feedback("请先填模型 ID", "warn")
+            return
+        key = str(src.get("key") or "")
+        cfg_path = dc.codex_config_path()
+        preview = "\n".join([
+            "客户端：{}".format(client[1]),
+            "配置文件：{}".format(cfg_path),
+            "模型：{}".format(model),
+            "接口地址：{}".format(dc.endpoints(self.dc_base_var.get().strip())["openai"]),
+            "环境变量：{} = {}（完整 Key，写入用户级）".format(dc.ENV_KEY_NAME, dc.mask_key(key)),
+            "源：{}".format(src.get("name") or "-"),
+        ])
+        if os.path.exists(cfg_path):
+            preview += "\n\n写入前自动备份原 config.toml（带时间戳）。"
+        else:
+            preview += "\n\n未找到 config.toml，将新建一份。"
+        preview += "\n写入后需完全退出并重启 Codex 才生效。"
+        ok = messagebox.askyesno(
+            "一键切换 Codex",
+            "即将把选中的源 + 模型真正写入本机 Codex：\n\n{}\n\n确认写入？".format(preview),
+            parent=self.root)
+        if not ok:
+            self.feedback("已取消一键切换（未写盘）", "warn")
+            return
+        try:
+            result = dc.apply_codex(model, key, self.dc_base_var.get().strip(), config_path=cfg_path)
+        except Exception as exc:
+            self.feedback("一键切换异常：{}".format(str(exc)[:120]), "err")
+            self.log("[DESKTOP] one-click failed: {}".format(exc), "ERR")
+            return
+        if result.get("error"):
+            self.feedback("一键切换失败：{}".format(result["error"][:120]), "err")
+            self.log("[DESKTOP] one-click failed: {}".format(result["error"]), "ERR")
+            return
+        env = result.get("env") or {}
+        env_part = "；环境变量已写入" if env.get("ok") else "；环境变量写入失败（{}）".format(env.get("msg"))
+        bak_part = "；备份 {}".format(os.path.basename(result["backup"])) if result.get("backup") else ""
+        self.feedback("已切换：model={}{}{}。重启 Codex 后生效。".format(
+            model, env_part, bak_part), "ok" if result.get("ok") else "warn")
+        self.dc_status_var.set("已一键切换 → {}（源：{}）".format(model, src.get("name") or "-"))
+        self.log("[DESKTOP] ONE-CLICK {} -> {} | cfg={} | env={} | backup={} | key={}".format(
+            client[0], model, cfg_path, env.get("ok"),
+            result.get("backup"), dc.mask_key(key)), "PUSH")
 
     def _open_dc_doc(self):
         result = getattr(self, "_dc_result", None)
