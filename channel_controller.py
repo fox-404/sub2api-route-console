@@ -379,8 +379,10 @@ class App:
 
         op2 = ttk.Frame(ops)
         op2.pack(fill="x", pady=(5, 0))
-        ttk.Button(op2, text="应用档位到选中模型", command=self.apply_selected).pack(side="left", padx=2)
-        ttk.Button(op2, text="本平台整组切换", command=self.apply_group).pack(side="left", padx=2)
+        self.apply_btn = ttk.Button(op2, text="应用档位到选中模型", command=self.apply_selected)
+        self.apply_btn.pack(side="left", padx=2)
+        self.group_btn = ttk.Button(op2, text="本平台整组切换", command=self.apply_group)
+        self.group_btn.pack(side="left", padx=2)
         ttk.Button(op2, text="撤销全部待推送", command=self.undo_all).pack(side="left", padx=2)
         ttk.Label(op2, text="测试对象：").pack(side="left", padx=(16, 0))
         self.test_target_var = tk.StringVar(value="当前配置")
@@ -388,6 +390,17 @@ class App:
                      values=("当前配置", "待推送目标")).pack(side="left", padx=4)
         self.write_evidence_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(op2, text="结果写入路由证据", variable=self.write_evidence_var).pack(side="left", padx=8)
+
+        # 推送选项（默认关闭，不改变既有行为）：删除模式 / 只推送已接入的模型
+        self.delete_mode_var = tk.BooleanVar(value=False)
+        self.only_connected_var = tk.BooleanVar(value=False)
+        opt2 = ttk.Frame(ops)
+        opt2.pack(fill="x", pady=(3, 0))
+        ttk.Checkbutton(opt2, text="删除模式（暂存=从 models.json 移除选中模型）",
+                        variable=self.delete_mode_var, command=self._on_push_option_change).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(opt2, text="只推送已接入的模型（忽略未接入→新增）",
+                        variable=self.only_connected_var,
+                        command=self._on_push_option_change).pack(side="left")
 
         rf = ttk.LabelFrame(tab2, text="模型列表（可多选；key 已打码）", padding=6)
         rf.grid(row=1, column=0, sticky="nsew")
@@ -2215,33 +2228,114 @@ class App:
         return t
 
     # ------------------------------------------------------------ 待推送
+    def _on_push_option_change(self):
+        """推送选项切换：同步按钮文字并即时反馈当前模式，避免误操作。"""
+        del_m = self.delete_mode_var.get()
+        only = self.only_connected_var.get()
+        self.apply_btn.configure(text="暂存删除选中模型" if del_m else "应用档位到选中模型")
+        self.group_btn.configure(text="整组暂存删除" if del_m else "本平台整组切换")
+        if del_m and only:
+            self.feedback("删除模式 + 只推送已接入：仅移除已接入模型，不处理任何新接入", "warn")
+        elif del_m:
+            self.feedback("删除模式已开：暂存=移除选中模型，推送时从 models.json 删除（二次确认、自动备份）", "warn")
+        elif only:
+            self.feedback("只推送已接入已开：忽略未接入→新增项，仅处理已在 models.json 的模型", "ok")
+        else:
+            self.feedback("推送选项已复位：已接入→切换，未接入→新增写入", "ok")
+
+    def _is_connected(self, mid):
+        return any(x.get("id") == mid for x in self.models)
+
     def apply_selected(self):
-        tier = self._chosen_tier()
-        if not tier:
-            self.log("没有可选的目标档位")
-            return
         ids = self._selected_ids()
         if not ids:
             self.log("请先在模型列表里选中至少一个模型")
             return
+
+        # 删除模式：选中的已接入模型暂存为「从 models.json 移除」
+        if self.delete_mode_var.get():
+            n = 0
+            skip_new = 0
+            skip_locked = 0
+            locked = set(self.cfg.get("locked_keys") or [])
+            for mid in ids:
+                m = next((x for x in self.models if x.get("id") == mid), None)
+                if not m:
+                    skip_new += 1
+                    continue
+                if (m.get("apiKey") or "") in locked:
+                    skip_locked += 1
+                    continue
+                self.pending[mid] = {
+                    "is_delete": True,
+                    "from_label": "已接入", "from_group": "已接入",
+                    "from_key": m.get("apiKey") or "",
+                    "note": "删除（推送时从 models.json 移除）",
+                }
+                n += 1
+            self._render_models()
+            self._render_pending()
+            msg = "删除模式：已暂存 {} 个待移除".format(n)
+            if skip_new:
+                msg += "；未接入 {} 个已跳过".format(skip_new)
+            if skip_locked:
+                msg += "；锁定 key {} 个已跳过".format(skip_locked)
+            self.feedback(msg, "ok" if n else "warn")
+            return
+
+        tier = self._chosen_tier()
+        if not tier:
+            self.log("没有可选的目标档位")
+            return
         n = 0
+        skip_new = 0
         for mid in ids:
+            # 只推送已接入：跳过未接入模型的「新增写入」
+            if self.only_connected_var.get() and not self._is_connected(mid):
+                skip_new += 1
+                continue
             if self._stage(mid, tier):
                 n += 1
         self._render_models()
         self._render_pending()
-        self.feedback("已暂存 {} 个模型 → {}（尚未写盘，可点推送）".format(
-            n, tier.get("group") or tier.get("label")), "ok" if n else "warn")
+        msg = "已暂存 {} 个模型 → {}（尚未写盘，可点推送）".format(
+            n, tier.get("group") or tier.get("label"))
+        if skip_new:
+            msg += "；未接入 {} 个已跳过".format(skip_new)
+        self.feedback(msg, "ok" if n else "warn")
 
     def apply_group(self):
+        plat = self._current_platform()
+        locked = set(self.cfg.get("locked_keys") or [])
+        n = 0
+        skipped = 0
+
+        if self.delete_mode_var.get():
+            # 删除模式：整组暂存删除（当前平台的已接入模型）
+            for m in self.models:
+                if platform_of(m, self.cfg) != plat:
+                    continue
+                if (m.get("apiKey") or "") in locked:
+                    skipped += 1
+                    continue
+                self.pending[m.get("id")] = {
+                    "is_delete": True,
+                    "from_label": "已接入", "from_group": "已接入",
+                    "from_key": m.get("apiKey") or "",
+                    "note": "删除（推送时从 models.json 移除）",
+                }
+                n += 1
+            self._render_models()
+            self._render_pending()
+            self.feedback("删除模式：{} 整组暂存 {} 个待移除；锁定 key 跳过 {} 个".format(
+                plat, n, skipped), "ok" if n else "warn")
+            return
+
         tier = self._chosen_tier()
         if not tier:
             self.log("没有可选的目标档位")
             return
         plat = tier["platform"]
-        locked = set(self.cfg.get("locked_keys") or [])
-        n = 0
-        skipped = 0
         for m in self.models:
             if platform_of(m, self.cfg) != plat:
                 continue
@@ -2315,6 +2409,12 @@ class App:
     def _render_pending(self):
         self.pv.delete(*self.pv.get_children())
         for mid, p in self.pending.items():
+            if p.get("is_delete"):
+                note = "删除（推送时从 models.json 移除，自动备份）"
+                self.pv.insert("", "end", values=(
+                    mid, p.get("from_group") or p.get("from_label") or "已接入",
+                    "删除 / 移除", "-", note))
+                continue
             note = ("新接入 key {}（写入 models.json）".format(mask(p.get("key")))
                     if p.get("is_new") else
                     "key {} → {}".format(mask(p.get("from_key") or ""), mask(p.get("key"))))
@@ -2329,7 +2429,11 @@ class App:
                 p.get("group") or p.get("label"), price_text, note))
         self._autofit_tree(self.pv)
         cnt = len(self.pending)
-        self.hint_var.set("待推送 {} 项".format(cnt) if cnt else "")
+        n_del = sum(1 for p in self.pending.values() if p.get("is_delete"))
+        hint = "待推送 {} 项".format(cnt)
+        if n_del:
+            hint += "（含 {} 项删除）".format(n_del)
+        self.hint_var.set(hint)
 
     # ------------------------------------------------------------ 自定义实测（任意 URL/key）
     def _toggle_key_visible(self):
@@ -2435,19 +2539,44 @@ class App:
         if not self.pending:
             self.log("没有待推送变更")
             return
+
+        only_connected = bool(getattr(self, "only_connected_var", None) and self.only_connected_var.get())
+
+        # 「只推送已接入」：把未接入→新增项从本次推送中剔除（保留在 pending 仅作展示，不写盘）
+        eff_pending = dict(self.pending)
+        skipped_new = []
+        if only_connected:
+            for mid, p in list(eff_pending.items()):
+                if p.get("is_new") and not p.get("is_delete"):
+                    skipped_new.append(mid)
+                    eff_pending.pop(mid, None)
+
+        if not eff_pending:
+            self.feedback("只推送已接入：{} 个未接入新增项已全部忽略，无变更可写盘".format(
+                len(skipped_new)), "warn")
+            return
+
         # 主动点击才弹确认框（区别于旧的异常提醒弹窗）：确认即写盘
-        preview = "\n".join("  {}：{}{} → {}".format(
-            mid, "新接入" if p.get("is_new") else (p.get("from_group") or p.get("from_label")),
-            "（未接入→接入）" if p.get("is_new") else "",
-            p.get("group") or p.get("label"))
-            for mid, p in list(self.pending.items())[:15])
-        if len(self.pending) > 15:
-            preview += "\n  … 另有 {} 项".format(len(self.pending) - 15)
-        n_add = sum(1 for p in self.pending.values() if p.get("is_new"))
+        def preview_line(mid, p):
+            if p.get("is_delete"):
+                return "  {}：删除（从 models.json 移除）".format(mid)
+            return "  {}：{}{} → {}".format(
+                mid, "新接入" if p.get("is_new") else (p.get("from_group") or p.get("from_label")),
+                "（未接入→接入）" if p.get("is_new") else "",
+                p.get("group") or p.get("label"))
+
+        preview = "\n".join(preview_line(mid, p) for mid, p in list(eff_pending.items())[:15])
+        if len(eff_pending) > 15:
+            preview += "\n  … 另有 {} 项".format(len(eff_pending) - 15)
+        n_add = sum(1 for p in eff_pending.values() if p.get("is_new"))
+        n_del = sum(1 for p in eff_pending.values() if p.get("is_delete"))
+        detail = "写回前自动备份原文件；新接入 {} 个，删除 {} 个".format(n_add, n_del)
+        if skipped_new:
+            detail += "；已忽略未接入新增 {} 个".format(len(skipped_new))
         ok = messagebox.askyesno(
             "确认推送到 WorkBuddy",
-            "即将推送 {} 个模型到 models.json（写回前自动备份原文件；其中新接入 {} 个）：\n\n{}\n\n确认继续？".format(
-                len(self.pending), n_add, preview), parent=self.root)
+            "即将处理 {} 个模型（{}）：\n\n{}\n\n确认继续？".format(
+                len(eff_pending), detail, preview), parent=self.root)
         if not ok:
             self.feedback("已取消推送（未写盘）", "warn")
             return
@@ -2455,8 +2584,16 @@ class App:
         new_models = json.loads(json.dumps(self.models))  # 深拷贝
         changed = []
         added = []
+        deleted = []
         by_id = {m.get("id"): m for m in new_models}
-        for mid, p in list(self.pending.items()):
+        for mid, p in list(eff_pending.items()):
+            if p.get("is_delete"):
+                # 删除模式：从待写回列表移除该模型
+                if mid in by_id:
+                    new_models = [m for m in new_models if m.get("id") != mid]
+                    by_id.pop(mid, None)
+                    deleted.append(mid)
+                continue
             if p.get("is_new"):
                 # 未接入：按目标档位新增一条完整模型配置（接入）
                 nm = p.get("new_model") or self._build_new_model(mid, p, {})
@@ -2494,15 +2631,22 @@ class App:
                 self.log("ADD  {} : 未接入 → {} | key {} | url {}".format(
                     mid, p.get("group") or p.get("label"),
                     mask(p.get("key")), p.get("url")), "PUSH")
+            for mid in deleted:
+                self.log("DEL  {} : 从 models.json 移除".format(mid), "PUSH")
             self.log("PUSH 备份文件：{}".format(bak), "PUSH")
             self.pending.clear()
             self._render_prices()  # 倍率变了，价格表单价跟着重算
             self._render_models()
             self._render_pending()
             self._refresh_dc_options()  # 桌面端切换的源/模型下拉同步新接入项
-            msg = "已推送 {} 个模型到 models.json".format(len(changed) + len(added))
+            msg = "已写回 models.json：切换 {} / 新接入 {} / 删除 {}".format(
+                len(changed), len(added), len(deleted))
             if added:
-                msg += "（新接入 {} 个：{}）".format(len(added), "、".join(added[:4]))
+                msg += "（新接入：{}）".format("、".join(added[:4]))
+            if deleted:
+                msg += "（删除：{}）".format("、".join(deleted[:4]))
+            if skipped_new:
+                msg += "；忽略未接入新增 {} 个".format(len(skipped_new))
             self.feedback("{}（备份 {}）".format(msg, bak), "ok")
         except Exception as exc:
             self.feedback("推送失败：{}".format(exc), "err")
