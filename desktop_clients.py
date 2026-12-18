@@ -10,12 +10,20 @@
   - Hermes：hermes model → Custom endpoint（OpenAI 兼容）
   - CC Switch：Codex / Claude Code 两个标签分别添加自定义供应商
 
+两种用法：
+- build()                      生成文本供界面展示/复制（不碰本机）。
+- apply_codex()/apply_env()    一键落盘：写 config.toml + 用户环境变量，写前自动备份。
+
 安全约定：
-- 不写任何客户端配置文件、不改环境变量、不发网络请求；只生成文本给界面展示/复制。
-- 完整 Key 只出现在返回的 secret 字段（供"复制 Key"按钮），日志/列表一律脱敏。
-- 模型 ID 必须是该 Key 所属分组实际可用的完整 ID，生成后仍需到客户端发短消息验证。
+- 完整 Key 只经 apply_* 写入用户级环境变量，或返回给『复制 Key』按钮；日志/列表一律脱敏。
+- 写 config.toml 前带时间戳备份；只改 model / provider / base_url，保留 MCP、plugins 等无关字段。
+- 一键写入后需重启客户端生效；模型 ID 必须是该 Key 分组实际可用的完整 ID。
 """
+import os
 import re
+import shutil
+import subprocess
+from datetime import datetime
 
 # 官方教程给出的规范地址：OpenAI 兼容 / Claude 原生分开写，避免客户端自动拼 /v1 时重复
 DEFAULT_BASE = "https://api.790053500.com"
@@ -220,3 +228,143 @@ def all_models(models_path_reader):
         if mid and mid not in ids:
             ids.append(mid)
     return ids
+
+
+# ---------------------------------------------------------------- 一键落盘
+ENV_KEY_NAME = "XINWANG_API_KEY"
+
+
+def codex_config_path():
+    """Codex 的 config.toml 路径（Windows / macOS / Linux 通用）。"""
+    return os.path.join(os.path.expanduser("~"), ".codex", "config.toml")
+
+
+def _section_bounds(lines, section):
+    """返回 (start, end)：section 区块的行号区间；section=None 指顶层（第一个表头之前）。
+    end 为开区间（不含下一个表头）。找不到 section 返回 None。
+    """
+    n = len(lines)
+    if section is None:
+        end = n
+        for i, ln in enumerate(lines):
+            if ln.lstrip().startswith("["):
+                end = i
+                break
+        return (0, end)
+    head = "[{}]".format(section)
+    start = None
+    for i, ln in enumerate(lines):
+        if ln.strip() == head:
+            start = i
+            break
+    if start is None:
+        return None
+    end = n
+    for j in range(start + 1, n):
+        if lines[j].lstrip().startswith("["):
+            end = j
+            break
+    return (start + 1, end)
+
+
+def _upsert_toml(lines, key, value, section=None):
+    """在指定区块内写入 key = "value"（存在则替换原值，不存在则追加）。
+    只动目标行，其余逐行原样保留。返回是否发生了改动。
+    """
+    bounds = _section_bounds(lines, section)
+    if bounds is None:
+        # 区块不存在：新建区块并写入
+        lines.append("")
+        lines.append("[{}]".format(section))
+        lines.append('{} = "{}"'.format(key, value))
+        return True
+    start, end = bounds
+    pat = re.compile(r"^\s*{}\s*=".format(re.escape(key)))
+    for i in range(start, end):
+        if pat.match(lines[i]):
+            new_line = '{} = "{}"'.format(key, value)
+            if lines[i] == new_line:
+                return False
+            lines[i] = new_line
+            return True
+    # 未找到：插在区块末尾（end 位置）
+    lines.insert(end, '{} = "{}"'.format(key, value))
+    return True
+
+
+def set_user_env(name, value):
+    """用 setx 写用户级环境变量（永久，重启后对客户端生效）。返回 (ok, msg)。"""
+    value = str(value)
+    if not value:
+        return False, "空值，未写入"
+    try:
+        p = subprocess.run(["setx", name, value], capture_output=True,
+                           text=True, timeout=20, shell=False)
+        out = (p.stdout or p.stderr or "").strip()
+        return (p.returncode == 0), (out or "退出码 {}".format(p.returncode))
+    except FileNotFoundError:
+        return False, "未找到 setx（非 Windows 环境）"
+    except Exception as exc:
+        return False, str(exc)[:200]
+
+
+def apply_codex(model_id, key, base=None, config_path=None, env_setter=None):
+    """一键切换 Codex：写 config.toml（model / provider / base_url）+ 设置 XINWANG_API_KEY 用户环境变量。
+
+    只改必要字段，保留 MCP、plugins、[windows] 等所有无关内容；写前带时间戳备份。
+    返回 dict：ok / config / backup / changed(list) / env(dict) / error。
+    env_setter 可注入以便测试时不真正改系统环境变量。
+    """
+    cfg = config_path or codex_config_path()
+    result = {"ok": False, "config": cfg, "backup": None,
+              "changed": [], "env": None, "error": None}
+    urls = endpoints(base)
+    try:
+        with open(cfg, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    except Exception as exc:
+        result["error"] = "读取 config.toml 失败：{}".format(exc)
+        return result
+
+    changed = []
+    for k, v, sec in (
+        ("model", str(model_id or "").strip(), None),
+        ("model_provider", "xinwang", None),
+        ("base_url", urls["openai"], "model_providers.xinwang"),
+        ("wire_api", "responses", "model_providers.xinwang"),
+        ("env_key", ENV_KEY_NAME, "model_providers.xinwang"),
+        ("requires_openai_auth", "false", "model_providers.xinwang"),
+    ):
+        if v and _upsert_toml(lines, k, v, sec):
+            changed.append("{}{} = {}".format("" if sec is None else sec + ".", k, v))
+
+    # 备份原文件（存在才备）
+    if os.path.exists(cfg):
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup = "{}.bak.{}".format(cfg, stamp)
+        try:
+            shutil.copy2(cfg, backup)
+            result["backup"] = backup
+        except Exception as exc:
+            result["error"] = "备份失败：{}".format(exc)
+            return result
+
+    # 原子写回
+    tmp = cfg + ".switch.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(tmp, cfg)
+    except Exception as exc:
+        result["error"] = "写入 config.toml 失败：{}".format(exc)
+        return result
+    result["changed"] = changed
+
+    # 写用户环境变量
+    setter = env_setter or set_user_env
+    ok, msg = setter(ENV_KEY_NAME, key)
+    result["env"] = {"name": ENV_KEY_NAME, "ok": bool(ok), "msg": str(msg)[:200]}
+    result["ok"] = bool(ok)
+    return result
