@@ -444,7 +444,7 @@ class App:
         # 自定义实测区：输入 URL/key/model，发真实请求（不写 models.json）
         fw = ttk.LabelFrame(tab3, text="自定义实测（粘贴任意 API 地址 + key + 模型，只读测试不写配置）", padding=6)
         fw.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-        self.custom_url_var = tk.StringVar(value="https://790053500.com/v1")
+        self.custom_url_var = tk.StringVar(value="https://lottery.example.com/v1")
         self.custom_key_var = tk.StringVar(value="")
         self.custom_model_var = tk.StringVar(value="gpt-6.1-terra")
         ttk.Label(fw, text="地址:").grid(row=0, column=0, sticky="w")

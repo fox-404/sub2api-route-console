@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """桌面端切换：按选中的「中转站源(key) + 模型 ID」生成各桌面客户端的连接配置。
 
-依据鑫旺官方教程 https://790053500.com/codex-help/index.html 整理，覆盖：
+依据鑫旺官方教程 https://lottery.example.com/codex-help/index.html 整理，覆盖：
   - Codex CLI / Codex 桌面版：写 ~/.codex/config.toml（Windows %USERPROFILE%\\.codex\\config.toml）
                                + 环境变量 XINWANG_API_KEY（responses 协议）
   - Claude Code：终端环境变量 ANTHROPIC_BASE_URL / ANTHROPIC_MODEL / ANTHROPIC_AUTH_TOKEN
@@ -26,21 +26,21 @@ import subprocess
 from datetime import datetime
 
 # 官方教程给出的规范地址：OpenAI 兼容 / Claude 原生分开写，避免客户端自动拼 /v1 时重复
-DEFAULT_BASE = "https://api.790053500.com"
+DEFAULT_BASE = "https://api.lottery.example.com"
 
 CLIENTS = [
     ("codex_cli", "Codex CLI", "openai", "config.toml + 终端环境变量",
-     "https://790053500.com/codex-help/index.html#codex-cli-setup"),
+     "https://lottery.example.com/codex-help/index.html#codex-cli-setup"),
     ("codex_desktop", "Codex 桌面版", "openai", "config.toml + 用户环境变量",
-     "https://790053500.com/codex-help/index.html#codex-desktop-setup"),
+     "https://lottery.example.com/codex-help/index.html#codex-desktop-setup"),
     ("claude_code", "Claude Code", "anthropic", "终端环境变量",
-     "https://790053500.com/codex-help/index.html#claude-code-setup"),
+     "https://lottery.example.com/codex-help/index.html#claude-code-setup"),
     ("claude_desktop", "Claude 桌面版", "anthropic", "GUI 第三方推理网关",
-     "https://790053500.com/codex-help/index.html#claude-desktop-setup"),
+     "https://lottery.example.com/codex-help/index.html#claude-desktop-setup"),
     ("hermes", "Hermes", "openai", "hermes model → Custom endpoint",
-     "https://790053500.com/codex-help/index.html#hermes-setup"),
+     "https://lottery.example.com/codex-help/index.html#hermes-setup"),
     ("cc_switch", "CC Switch", "both", "GUI 自定义供应商（Codex + Claude Code）",
-     "https://790053500.com/codex-help/index.html#cc-switch-setup"),
+     "https://lottery.example.com/codex-help/index.html#cc-switch-setup"),
 ]
 
 

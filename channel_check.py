@@ -3,9 +3,9 @@
 """两个站点的渠道状态检测 + 我实际使用的密钥分组对应。
 
 站点与接口差异（2026-11-25 实测）：
-  签到站 sub.pikaqiu.shop  → v2 接口 /api/v1/channel-monitor-v2/*
+  签到站 checkin.example.com  → v2 接口 /api/v1/channel-monitor-v2/*
                               matrix?group_by=platform_group_model 带 group_name / group_id
-  抽奖站 790053500.com    → 只有 v1 接口 /api/v1/channel-monitors
+  抽奖站 lottery.example.com    → 只有 v1 接口 /api/v1/channel-monitors
                               v2 返回 403 CHANNEL_MONITOR_MODE_MISMATCH
                               v1 无 group_id，name 即分组名（group_name 字段为空）
 我的分组：两站都用 GET /api/v1/keys（分页），每条密钥自带 group{id,name,platform,rate_multiplier}。
@@ -691,7 +691,7 @@ def check_all(short="90m", long="7d", timeout=30, only=None):
                         "url": base.rstrip("/") + "/v1",
                     }
         result["rate_changes"] = diff_group_rates(site["key"], groups, hist)
-        # 实际调用日志：只对抽奖站抓（用户指定 790053500.com/usage）；失败不影响主监控
+        # 实际调用日志：只对抽奖站抓（用户指定 lottery.example.com/usage）；失败不影响主监控
         if site["key"] == "lottery":
             try:
                 result["usage"] = usage_check(base, token, timeout)

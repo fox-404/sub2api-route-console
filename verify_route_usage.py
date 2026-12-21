@@ -24,7 +24,7 @@ G_MID = cfg["platforms"]["openai"][2]["group"]
 
 def model(mid, key):
     return {"id": mid, "name": mid + "（o/低价 0.045x）", "apiKey": key,
-            "url": "https://790053500.com/v1"}
+            "url": "https://lottery.example.com/v1"}
 
 
 def mkdata(mon_rows, fee_groups=None):
