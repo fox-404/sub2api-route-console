@@ -261,6 +261,7 @@ class App:
         ttk.Checkbutton(bar, text="自动刷新 20 分钟", variable=self.auto_var,
                         command=self._toggle_auto).pack(side="left", padx=6)
         ttk.Button(bar, text="打开日志", command=self._open_log).pack(side="left", padx=4)
+        ttk.Button(bar, text="▶ 测试所有模型（弹窗结果）", command=self.test_all).pack(side="right", padx=(4, 0))
         ttk.Button(bar, text="▶ 测试真实请求（选中）", command=self.test_selected).pack(side="right", padx=(4, 0))
         self.push_btn = ttk.Button(bar, text="推送到 WorkBuddy", command=self.push)
         self.push_btn.pack(side="right", padx=4)
@@ -2596,6 +2597,122 @@ class App:
             self.feedback(summary.replace("[TEST] ", ""))
 
         self._run_bg(work, done, "实测失败")
+
+    # ------------------------------------------------------------ 测试所有模型（结果弹窗）
+    def test_all(self):
+        """一次测试 models.json 里全部模型（按测试对象取当前配置或待推送目标），完成后弹窗显示所有结果。"""
+        target = self.test_target_var.get()
+        jobs = []
+        for m in self.models:
+            mid = m.get("id")
+            if not mid:
+                continue
+            p = self.pending.get(mid)
+            if target == "待推送目标" and p:
+                key, url = p["key"], p["url"]
+                group = p.get("group") or p.get("label") or ""
+            else:
+                key, url = m.get("apiKey"), m.get("url")
+                t = tier_of_key(self.cfg, key)
+                group = (t or {}).get("group") or (t or {}).get("label") or ""
+            if not key or not url:
+                continue
+            jobs.append((mid, key, url, group or mid))
+
+        if not jobs:
+            self.feedback("没有可测试的模型（缺少 key/url）", "warn")
+            return
+
+        self.feedback("批量实测中：全部 {} 个模型（{}），完成后弹窗显示结果…".format(len(jobs), target))
+
+        def work():
+            rows = []
+            for mid, key, url, group in jobs:
+                r = post_chat(url, key, mid)
+                rows.append((group, mid, r))
+            return rows
+
+        def done(rows):
+            ok = sum(1 for _g, _m, r in rows if r["ok"])
+            lines = []
+            for group, mid, r in rows:
+                flag = "OK " if r["ok"] else "FAIL"
+                lines.append("[TEST] {} {:<26} HTTP={:<4} {}s tries={} {}".format(
+                    flag, mid, r["status"], r["sec"], r["tries"],
+                    r["content"] or r["error"][:60]))
+            lines.append("[TEST] 可用 {}/{}（全部模型）".format(ok, len(rows)))
+            self.msgq.put(("test", lines))
+            if self.write_evidence_var.get() and rows:
+                doc = load_json(LIVE_TEST, {"results": []})
+                index = {(str(x.get("group")), str(x.get("model"))): x for x in doc.get("results", [])}
+                now = datetime.now().astimezone().isoformat(timespec="seconds")
+                for group, mid, r in rows:
+                    index[(str(group), str(mid))] = {
+                        "group": group, "model": mid, "ok": r["ok"], "status": r["status"],
+                        "sec": r["sec"], "error": r.get("error") or "", "tested_at": now}
+                doc["results"] = list(index.values())
+                doc["updated_at"] = now
+                try:
+                    atomic_json(LIVE_TEST, doc)
+                    lines.append("[TEST] 结果已写入 {}".format(os.path.basename(LIVE_TEST)))
+                except OSError as exc:
+                    self.log("[TEST] 写结果文件失败：{}".format(exc))
+            self.feedback("全部实测完成：可用 {}/{}，结果见弹窗".format(ok, len(rows)),
+                          "ok" if ok == len(rows) else "warn")
+            self._show_test_popup(rows, ok, target)
+
+        self._run_bg(work, done, "批量实测失败")
+
+    def _show_test_popup(self, rows, ok, target):
+        """结果弹窗：表格列出全部模型的实测结果，可复制。"""
+        win = tk.Toplevel(self.root)
+        win.title("测试所有模型 - 结果（可用 {}/{}）".format(ok, len(rows)))
+        win.transient(self.root)
+        win.geometry("1040x620")
+
+        top = ttk.Frame(win, padding=(10, 8))
+        top.pack(fill="x")
+        ttk.Label(top, text="测试对象：{}    模型总数：{}    可用：{}    失败：{}".format(
+            target, len(rows), ok, len(rows) - ok),
+            foreground="#1e8449" if ok == len(rows) else "#c0392b").pack(side="left")
+
+        cols = ("group", "model", "state", "http", "sec", "tries", "detail")
+        frame = ttk.Frame(win, padding=(10, 0))
+        frame.pack(fill="both", expand=True)
+        tv = ttk.Treeview(frame, columns=cols, show="headings", height=22)
+        heads = (("group", "分组", 130), ("model", "模型", 220), ("state", "结果", 60),
+                 ("http", "HTTP", 60), ("sec", "耗时", 65), ("tries", "次数", 55),
+                 ("detail", "回复 / 错误", 400))
+        for key, text, width in heads:
+            tv.heading(key, text=text)
+            tv.column(key, width=width, anchor="w")
+        tv.tag_configure("ok", foreground="#1e8449")
+        tv.tag_configure("fail", foreground="#c0392b")
+        vsb = ttk.Scrollbar(frame, orient="vertical", command=tv.yview)
+        tv.configure(yscrollcommand=vsb.set)
+        tv.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        for group, mid, r in rows:
+            detail = r["content"] or r["error"][:100]
+            tv.insert("", "end", values=(
+                group, mid, "OK" if r["ok"] else "FAIL", r["status"], r["sec"],
+                r["tries"], detail), tags=("ok" if r["ok"] else "fail",))
+        self._autofit_tree(tv)
+
+        foot = ttk.Frame(win, padding=(10, 8))
+        foot.pack(fill="x")
+        def copy_all():
+            txt = "\n".join("{}  {}  {}  HTTP{}  {}s  {}".format(
+                g, m, "OK" if r["ok"] else "FAIL", r["status"], r["sec"],
+                r["content"] or r["error"][:100]) for g, m, r in rows)
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(txt)
+                self.feedback("已复制全部 {} 条结果到剪贴板".format(len(rows)), "ok")
+            except Exception as exc:
+                self.feedback("复制失败：{}".format(exc), "err")
+        ttk.Button(foot, text="复制全部结果", command=copy_all).pack(side="left")
+        ttk.Button(foot, text="关闭", command=win.destroy).pack(side="right")
 
     # ------------------------------------------------------------ 推送
     def push(self):
