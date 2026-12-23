@@ -267,28 +267,35 @@ def _section_bounds(lines, section):
     return (start + 1, end)
 
 
+def _toml_value(value):
+    """TOML 值格式化：布尔 true/false 写裸字面量，其余写带引号字符串。"""
+    s = str(value)
+    return s.lower() if s.lower() in ("true", "false") else '"{}"'.format(s)
+
+
 def _upsert_toml(lines, key, value, section=None):
-    """在指定区块内写入 key = "value"（存在则替换原值，不存在则追加）。
-    只动目标行，其余逐行原样保留。返回是否发生了改动。
+    """在指定区块内写入 key = value（存在则替换原值，不存在则追加）。
+    只动目标行，其余逐行原样保留。布尔值保持裸字面量，不误写成字符串。
+    返回是否发生了改动。
     """
+    new_line = '{} = {}'.format(key, _toml_value(value))
     bounds = _section_bounds(lines, section)
     if bounds is None:
         # 区块不存在：新建区块并写入
         lines.append("")
         lines.append("[{}]".format(section))
-        lines.append('{} = "{}"'.format(key, value))
+        lines.append(new_line)
         return True
     start, end = bounds
     pat = re.compile(r"^\s*{}\s*=".format(re.escape(key)))
     for i in range(start, end):
         if pat.match(lines[i]):
-            new_line = '{} = "{}"'.format(key, value)
             if lines[i] == new_line:
                 return False
             lines[i] = new_line
             return True
     # 未找到：插在区块末尾（end 位置）
-    lines.insert(end, '{} = "{}"'.format(key, value))
+    lines.insert(end, new_line)
     return True
 
 
