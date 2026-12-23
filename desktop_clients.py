@@ -306,8 +306,9 @@ def set_user_env(name, value):
         return False, "空值，未写入"
     try:
         p = subprocess.run(["setx", name, value], capture_output=True,
-                           text=True, timeout=20, shell=False)
-        out = (p.stdout or p.stderr or "").strip()
+                           timeout=20, shell=False)
+        raw = (p.stdout or p.stderr or b"").strip()
+        out = raw.decode("mbcs", errors="replace") if isinstance(raw, bytes) else str(raw).strip()
         return (p.returncode == 0), (out or "退出码 {}".format(p.returncode))
     except FileNotFoundError:
         return False, "未找到 setx（非 Windows 环境）"
