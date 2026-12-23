@@ -431,6 +431,7 @@ class App:
                         command=self._on_push_option_change).pack(side="left")
 
         rf = ttk.LabelFrame(tab2, text="模型列表（可多选；key 已打码）", padding=6)
+        self.model_lf = rf
         rf.grid(row=1, column=0, sticky="nsew")
         mcols = ("sel", "id", "plat", "status", "tier", "price", "diff", "key", "url")
         self.tv = ttk.Treeview(rf, columns=mcols, show="headings", selectmode="extended")
@@ -2223,7 +2224,10 @@ class App:
         self._refresh_tiers()
         self._redraw_models_keep_selection()
         n = len(self._tiers_cache)
-        self.feedback("平台 {}：{} 个档位可选（差价列已按此平台目标档更新）".format(plat, n))
+        counts = getattr(self, "_tier_counts", {})
+        summary = " / ".join("{} {}".format(p, c) for p, c in counts.items())
+        self.feedback("平台 {}：{} 个档位可选（全部 {} 个：{}；差价列已按此平台目标档更新）".format(
+            plat, n, sum(counts.values()), summary))
 
     def _on_tier_change(self, event=None):
         tier = self._chosen_tier()
@@ -2249,13 +2253,31 @@ class App:
             self.feedback("目标档位：{}　红=更贵 绿=更便宜{}".format(
                 tier_display(tier), sample))
 
+    def _tier_ladder(self, plat):
+        """某平台的候选档位：route_config 手工档位 + 本地保存的中转站源，按 key 去重。
+
+        档位清单以本地 route_config.json / api_sources.json 为准，一列不少：这是用户
+        手工维护或导入的切换目标。实时 /keys 数据只用于「按 key 反查真实信息」
+        （见 apis.to_tier）和温和提醒，绝不拿 key 在不在索引里当档位存废判据。
+        """
+        ladder = sorted(self.cfg.get("platforms", {}).get(plat, []), key=lambda x: x["rate"])
+        known_keys = {str(t.get("key") or "") for t in ladder if t.get("key")}
+        for src in (apis.load_sources().get("sources") or []):
+            tier = apis.to_tier(src, self.cfg, getattr(self, "_key_index", None))
+            if tier["platform"] != plat:
+                continue
+            # 同一把 key 若 route_config 已有档位，不再重复列一遍
+            if tier.get("key") and tier["key"] in known_keys:
+                continue
+            ladder.append(tier)
+            if tier.get("key"):
+                known_keys.add(tier["key"])
+        return ladder
+
     def _refresh_tiers(self):
         plat = self._current_platform()
-        ladder = sorted(self.cfg.get("platforms", {}).get(plat, []), key=lambda x: x["rate"])
-        # 档位清单以本地 route_config.json 为准，一列不少：这是用户手工维护的切换目标。
-        # 实时 /keys 数据只用于「按 key 反查真实信息」（见 apis.to_tier）和温和提醒，
-        # 绝不拿 key 在不在索引里当档位存废判据 —— /keys 的 key 可能脱敏/分页缺失/改绑，
-        # 查不到不代表组被删；用它过滤会让正常档位凭空消失。
+        ladder = self._tier_ladder(plat)
+        # 只温和提醒：/keys 的 key 可能脱敏/分页缺失/改绑，查不到不代表组被删
         key_index = getattr(self, "_key_index", None) or {}
         if key_index:
             live_groups = set()
@@ -2274,19 +2296,6 @@ class App:
                 self.log("提醒：{} 个档位的站点分组当前未读到（{}），档位仍保留，可到站点核对".format(
                     len(missing), names), "WARN")
             self._stale_tier_sig = sig
-        # 本地保存的中转站源也作为候选档位：按 key 从检测的 /keys 索引反查真实分组
-        # （真实组名/倍率/平台/站点地址），查不到才用 route_config 或手填兜底
-        known_keys = {str(t.get("key") or "") for t in ladder if t.get("key")}
-        for src in (apis.load_sources().get("sources") or []):
-            tier = apis.to_tier(src, self.cfg, getattr(self, "_key_index", None))
-            if tier["platform"] != plat:
-                continue
-            # 同一把 key 若 route_config 已有档位，不再重复列一遍
-            if tier.get("key") and tier["key"] in known_keys:
-                continue
-            ladder.append(tier)
-            if tier.get("key"):
-                known_keys.add(tier["key"])
         labels = [tier_display(t) for t in ladder]
         self.tier_cb.configure(values=labels)
         if labels:
@@ -2306,6 +2315,12 @@ class App:
         else:
             self.tier_var.set("")
         self._tiers_cache = ladder
+        # 显示全平台档位总数，避免「目标档位」按平台筛选后看起来像漏了分组
+        self._tier_counts = {p: len(self._tier_ladder(p)) for p in self.platforms}
+        if hasattr(self, "model_lf"):
+            summary = " / ".join("{} {}".format(p, n) for p, n in self._tier_counts.items())
+            self.model_lf.configure(text="模型列表（可多选；key 已打码）　档位共 {}：{}".format(
+                sum(self._tier_counts.values()), summary))
 
     def _chosen_tier(self):
         idx = self.tier_cb.current()
