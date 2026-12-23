@@ -126,6 +126,33 @@ def tier_of_key(cfg, key):
     return None
 
 
+def tier_custom_name(tier):
+    """用户给档位/源自起的名字：route_config.platforms[].label（如 o/较低价 0.12x）
+    或 api_sources.sources[].name（如 lottery/codex专用）。不存在时返回空串。"""
+    if not tier:
+        return ""
+    group = str(tier.get("group") or "").strip()
+    label = str(tier.get("label") or "").strip()
+    if label and label != group:
+        return label
+    return str(tier.get("_source_name") or "").strip()
+
+
+def tier_display(tier, empty="锁定/未登记"):
+    """档位完整显示：用户设置的名字 ｜ 站点真实分组 ×倍率。
+    自定名与分组重复时只显示一次，不编造名字。"""
+    if not tier:
+        return empty
+    name = tier_custom_name(tier)
+    group = str(tier.get("group") or "").strip()
+    rate = tier.get("rate")
+    rate_s = "×{}".format(rate) if rate not in (None, "") else "×?"
+    group_part = "{} {}".format(group, rate_s) if group else rate_s
+    if name and name not in group_part:
+        return "{} ｜ {}".format(name, group_part)
+    return group_part
+
+
 def post_chat(base, key, model, timeout=30, content=PING, max_tokens=32):
     """真实 chat 请求。头必须与 live_call_test 一致，否则网关 502 误判。502 自动复测一次。"""
     import urllib.request as ur
@@ -407,8 +434,8 @@ class App:
         rf.grid(row=1, column=0, sticky="nsew")
         mcols = ("sel", "id", "plat", "status", "tier", "price", "diff", "key", "url")
         self.tv = ttk.Treeview(rf, columns=mcols, show="headings", selectmode="extended")
-        for c, t, w in zip(mcols, ("✓", "模型 id", "平台", "状态", "当前分组", "输入/输出每1K", "目标差价/1K", "key", "url"),
-                           (28, 185, 70, 72, 175, 165, 150, 110, 140)):
+        for c, t, w in zip(mcols, ("✓", "模型 id", "平台", "状态", "当前档位（名字｜分组×倍率）", "输入/输出每1K", "目标差价/1K", "key", "url"),
+                           (28, 185, 70, 72, 260, 165, 150, 110, 140)):
             self.tv.heading(c, text=t)
             self.tv.column(c, width=w, anchor="w")
         self.tv.column("sel", width=28, anchor="center")
@@ -1309,7 +1336,7 @@ class App:
             if m:
                 key = m.get("apiKey") or ""
                 tier = tier_of_key(cfg, key)
-                label = tier.get("group") if tier else "锁定/未登记"
+                label = tier_display(tier)
                 pr = self.price_rows.get(mid) or {}
                 price_text = "{} / {}".format(pr.get("input_text", "-"), pr.get("output_text", "-"))
                 status = "已接入"
@@ -2219,8 +2246,8 @@ class App:
                 if delta is not None:
                     sample = " | 例 {} 输入 {}".format(m.get("id"), "¥{:+.5f}/1K".format(delta * mp.USD_TO_CNY))
                     break
-            self.feedback("目标档位：{}（×{}）{}　红=更贵 绿=更便宜".format(
-                tier.get("group") or tier.get("label"), tier.get("rate"), sample))
+            self.feedback("目标档位：{}　红=更贵 绿=更便宜{}".format(
+                tier_display(tier), sample))
 
     def _refresh_tiers(self):
         plat = self._current_platform()
@@ -2243,8 +2270,7 @@ class App:
             sig = "|".join("{}:{}".format(plat, str(t.get("group") or t.get("label") or ""))
                            for t in missing)
             if missing and sig != getattr(self, "_stale_tier_sig", ""):
-                names = "、".join("{}×{}".format(t.get("group") or t.get("label"), t.get("rate"))
-                                 for t in missing[:6])
+                names = "、".join(tier_display(t) for t in missing[:6])
                 self.log("提醒：{} 个档位的站点分组当前未读到（{}），档位仍保留，可到站点核对".format(
                     len(missing), names), "WARN")
             self._stale_tier_sig = sig
@@ -2261,7 +2287,7 @@ class App:
             ladder.append(tier)
             if tier.get("key"):
                 known_keys.add(tier["key"])
-        labels = ["{} | ×{}".format(t.get("group") or t.get("label"), t.get("rate")) for t in ladder]
+        labels = [tier_display(t) for t in ladder]
         self.tier_cb.configure(values=labels)
         if labels:
             # 默认选一个与该平台当前在用档位「不同倍率」的档，避免打开全是"同倍率"看不到效果
@@ -2363,7 +2389,7 @@ class App:
         self._render_models()
         self._render_pending()
         msg = "已暂存 {} 个模型 → {}（尚未写盘，可点推送）".format(
-            n, tier.get("group") or tier.get("label"))
+            n, tier_display(tier))
         if skip_new:
             msg += "；未接入 {} 个已跳过".format(skip_new)
         self.feedback(msg, "ok" if n else "warn")
@@ -2411,7 +2437,7 @@ class App:
         self._render_models()
         self._render_pending()
         self.feedback("{} 整组暂存 {} 个 → {}；锁定 key 跳过 {} 个".format(
-            plat, n, tier.get("group") or tier.get("label"), skipped), "ok" if n else "warn")
+            plat, n, tier_display(tier), skipped), "ok" if n else "warn")
 
     def _stage(self, mid, tier):
         """暂存一个模型的目标变更。已接入→切换 key/url；未接入→按目标档位新增写入。"""
@@ -2424,10 +2450,13 @@ class App:
         old = tier_of_key(self.cfg, m.get("apiKey")) if m else None
         p = {
             "key": tier["key"], "url": tier["url"], "label": tier.get("label"),
+            "custom_name": tier_custom_name(tier),
             "group": tier.get("group") or tier.get("label"),
             "rate": tier.get("rate"),
             "from_label": (old or {}).get("label") or ("未接入" if is_new else "锁定/未登记"),
             "from_group": (old or {}).get("group") or (old or {}).get("label") or ("未接入" if is_new else "锁定/未登记"),
+            "from_display": tier_display(old, "未接入" if is_new else "锁定/未登记"),
+            "to_display": tier_display(tier),
             "from_key": (m or {}).get("apiKey") or "",
             "is_new": is_new,
         }
@@ -2459,7 +2488,7 @@ class App:
         nm["id"] = mid
         nm["apiKey"] = tier.get("key") or ""
         nm["url"] = tier.get("url") or nm.get("url") or ""
-        label = tier.get("label") or ""
+        label = tier_custom_name(tier) or tier.get("label") or ""
         nm["name"] = "{}（{}）".format(mid, label) if label else mid
         return nm
 
@@ -2489,8 +2518,8 @@ class App:
             target_out = mp.per_k_token(pr.get("output_price"), rate)
             price_text = "{} / {}".format(mp.fmt_price(target_in), mp.fmt_price(target_out))
             self.pv.insert("", "end", values=(
-                mid, p.get("from_group") or p.get("from_label"),
-                p.get("group") or p.get("label"), price_text, note))
+                mid, p.get("from_display") or p.get("from_group") or p.get("from_label"),
+                p.get("to_display") or p.get("group") or p.get("label"), price_text, note))
         self._autofit_tree(self.pv)
         cnt = len(self.pending)
         n_del = sum(1 for p in self.pending.values() if p.get("is_delete"))
@@ -2741,9 +2770,9 @@ class App:
             if p.get("is_delete"):
                 return "  {}：删除（从 models.json 移除）".format(mid)
             return "  {}：{}{} → {}".format(
-                mid, "新接入" if p.get("is_new") else (p.get("from_group") or p.get("from_label")),
+                mid, "新接入" if p.get("is_new") else (p.get("from_display") or p.get("from_group") or p.get("from_label")),
                 "（未接入→接入）" if p.get("is_new") else "",
-                p.get("group") or p.get("label"))
+                p.get("to_display") or p.get("group") or p.get("label"))
 
         preview = "\n".join(preview_line(mid, p) for mid, p in list(eff_pending.items())[:15])
         if len(eff_pending) > 15:
@@ -2787,9 +2816,10 @@ class App:
                 continue
             m["apiKey"] = p["key"]
             m["url"] = p["url"]
-            new_name = re.sub(r"（[^（）]*）\s*$", "（{}）".format(p["label"]), m.get("name") or "")
+            name_suffix = p.get("custom_name") or p["label"]
+            new_name = re.sub(r"（[^（）]*）\s*$", "（{}）".format(name_suffix), m.get("name") or "")
             if new_name == m.get("name"):
-                new_name = "{}（{}）".format(m.get("name") or m.get("id"), p["label"])
+                new_name = "{}（{}）".format(m.get("name") or m.get("id"), name_suffix)
             m["name"] = new_name
             changed.append(mid)
 
@@ -2802,14 +2832,14 @@ class App:
                 p = self.pending.get(mid)
                 if p:
                     self.log("PUSH {} : {} → {} | key {}→{} | url {}".format(
-                        mid, p.get("from_group") or p.get("from_label"),
-                        p.get("group") or p.get("label"),
+                        mid, p.get("from_display") or p.get("from_group") or p.get("from_label"),
+                        p.get("to_display") or p.get("group") or p.get("label"),
                         mask(p.get("from_key")), mask(p.get("key")), p.get("url")),
                         "PUSH")
             for mid in added:
                 p = self.pending.get(mid) or {}
                 self.log("ADD  {} : 未接入 → {} | key {} | url {}".format(
-                    mid, p.get("group") or p.get("label"),
+                    mid, p.get("to_display") or p.get("group") or p.get("label"),
                     mask(p.get("key")), p.get("url")), "PUSH")
             for mid in deleted:
                 self.log("DEL  {} : 从 models.json 移除".format(mid), "PUSH")
