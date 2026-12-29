@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""独立模块：大模型指纹检验 / 对比（基于开源项目 relaycheck）。
+"""独立模块：大模型指纹检验 / 对比（基于开源项目 relaycheck + Dubias）。
 
 开源依据
 --------
-上游项目：https://github.com/YanYunCY/relaycheck  (MIT, v0.2.2)
-方法文档：https://github.com/YanYunCY/relaycheck/blob/main/docs/METHOD.zh-CN.md
-参考指纹：https://github.com/YanYunCY/relaycheck/tree/main/refs
-相关研究：DFA (arXiv 2610.37086)、API-TAIL (arXiv 2610.36801)、
-          影子 API 审计 (arXiv 2603.01919)
+A. relaycheck：https://github.com/YanYunCY/relaycheck  (MIT, v0.2.2)
+   方法：24 有限选项探针 × 24 采样 + 置换卡方 / Cauchy 组合，另查协议/计费/上下文。
+   参考库：gpt-6-astra、gpt-6.1-sol、gpt-6.1-terra、gpt-6-luna、gpt-5.3-codex。
+B. Dubias：https://github.com/Ikaleio/dubias  (MIT, lmfpd 0.4.0)
+   方法：36 道固定整数题（1~355）+ 分词器探测，与统一参考库比对排名并给置信度。
+   参考库含 gpt-6.3-astra、gpt-6.2-sol、gpt-6.2-astra、gpt-6.1-terra、
+         gpt-6-astra、gpt-5.6-luna、claude-opus-5.6 等（见 data/unified_bank.json）。
 
-本模块不自己实现探针或统计算法，只做三件事：
-  1) 封装调用开源 relaycheck，对指定中转档位验货（模型身份 / 协议 / 计费 / 上下文）；
-  2) 管理参考指纹：列出内置参考、用可信官方端点生成新参考；
-  3) 离线对比两份 relaycheck --json 报告，看两个档位或前后两次是否同源。
+为什么两套：relaycheck 的参考指纹没有 6.2 / 6.3 系，也没有 Claude；
+gpt-6.3-astra 必须用 Dubias 才有现成参考可比。本模块按模型自动选引擎，
+不自己实现探针或统计算法，只做封装、参考指纹管理、报告对比。
 
 关键纪律
 --------
@@ -46,7 +47,27 @@ from typing import Any, Dict, List, Optional, Tuple
 HERE = Path(__file__).resolve().parent
 PRIVATE = HERE / "private"
 UPSTREAM = "https://github.com/YanYunCY/relaycheck"
+DUBIAS = "https://github.com/Ikaleio/dubias"
 UPSTREAM_LICENSE = "MIT"
+
+# Dubias unified_bank.json 中与本项目直接相关的模型（已核验存在）
+DUBIAS_REFS = (
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-terra",
+    "gpt-6-astra",
+    "gpt-5.6-luna",
+    "claude-opus-5.6",
+)
+
+
+def engine_for(model: str) -> str:
+    """按声称模型自动选择有对应参考指纹的开源引擎。"""
+    m = model.lower()
+    if m in BUILTIN_REFS or m.startswith("gpt-6.1-") or m.startswith("gpt-6-luna") or m.startswith("gpt-5.3-codex"):
+        return "relaycheck"
+    return "dubias"  # 6.2 / 6.3 / Claude / 其他新模型：relaycheck 无参考，用 Dubias 库
 
 # relaycheck refs/ 内置参考指纹（2026-10-31 校准，探针集 v2）
 BUILTIN_REFS: Dict[str, Dict[str, Any]] = {
@@ -165,6 +186,61 @@ def make_reference(
     return _run(cmd, timeout=timeout)
 
 
+def detect_dubias(
+    base_url: str,
+    model: str,
+    *,
+    key_env: str = "RELAY_KEY",
+    api: str = "responses",
+    effort: str = "",
+    count: int = 3,
+    parallel: int = 3,
+    timeout: float = 120.0,
+) -> Dict[str, Any]:
+    """调用 Dubias Python SDK (lmfpd) 做数字指纹对比；key 只从环境变量读。"""
+    api_key = os.environ.get(key_env)
+    if not api_key:
+        raise EnvironmentError("环境变量 {} 未设置".format(key_env))
+    try:
+        import lmfpd
+    except ImportError as exc:
+        raise RuntimeError(
+            "缺少 lmfpd（Dubias Python SDK）；执行 pip install lmfpd 后重试"
+        ) from exc
+    detector = lmfpd.load()
+    result = detector.detect(
+        base_url,
+        api_key,
+        model,
+        api=api,
+        effort=effort,
+        count=count,
+        parallel=parallel,
+        timeout=timeout,
+    )
+    analysis = result.get("analysis") if isinstance(result, dict) else None
+    return {
+        "engine": "dubias",
+        "built_at": getattr(detector, "built_at", None),
+        "prediction": analysis.get("prediction") if isinstance(analysis, dict) else None,
+        "error": result.get("error") if isinstance(result, dict) else None,
+        "samples": result.get("samples") if isinstance(result, dict) else None,
+        "raw": result,
+    }
+
+
+def dubias_bank_models() -> List[str]:
+    """列出 Dubias 参考库中的全部模型名（需已安装 lmfpd 并首次下载参考数据）。"""
+    try:
+        import lmfpd
+    except ImportError as exc:
+        raise RuntimeError("缺少 lmfpd；执行 pip install lmfpd") from exc
+    detector = lmfpd.load()
+    bank = getattr(detector, "bank", None) or {}
+    models = bank.get("models") if isinstance(bank, dict) else None
+    return sorted(models.keys()) if isinstance(models, dict) else list(DUBIAS_REFS)
+
+
 def _extract_verdict(doc: Any) -> Dict[str, Any]:
     """宽松提取 relaycheck --json 报告里的结论、p 值与分组状态。"""
     if not isinstance(doc, dict):
@@ -247,11 +323,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="大模型指纹检验 / 对比（基于开源项目 relaycheck）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("refs", help="列出上游内置参考指纹及覆盖边界")
+    sub.add_parser("refs", help="列出两套开源参考指纹及覆盖边界")
+    sub.add_parser("bank", help="列出 Dubias 参考库中的全部模型名")
     sub.add_parser("tiers", help="列出本项目可用于检验的档位（不显示 key）")
     sub.add_parser("setup", help="打印上游安装与参考指纹同步说明")
 
-    p_check = sub.add_parser("check", help="调用 relaycheck 对档位/端点验货")
+    p_check = sub.add_parser("check", help="对档位/端点做大模型指纹验货")
+    p_check.add_argument("--engine", choices=["auto", "relaycheck", "dubias"], default="auto",
+                         help="auto 按模型自动选有参考指纹的引擎（6.3-astra/6.2-sol → dubias）")
+    p_check.add_argument("--effort", default="", help="Dubias 推理强度，如 low（省钱，官方 6.3-astra 采样用 low）")
+    p_check.add_argument("--count", type=int, default=3, help="Dubias 采样轮数（默认 3）")
+    p_check.add_argument("--parallel", type=int, default=3, help="Dubias 并发数（默认 3）")
     p_check.add_argument("--base-url", help="OpenAI 兼容 / Anthropic 端点 base_url")
     p_check.add_argument("--tier", help="按项目档位名取 base_url（匹配 api_sources.json 的 name）")
     p_check.add_argument("--model", required=True, help="声称的模型名，如 gpt-6.1-terra")
@@ -282,12 +364,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     if args.cmd == "refs":
-        print("上游：{} ({})\n".format(UPSTREAM, UPSTREAM_LICENSE))
-        print("内置参考指纹（统计探针集 v2）：")
+        print("引擎 A：{} ({}) —— 统计探针集 v2".format(UPSTREAM, UPSTREAM_LICENSE))
         for name, info in BUILTIN_REFS.items():
             print("  {:<16} {:<20} {}".format(name, info["api"], info["note"]))
-        print("\n已知边界：暂无 Claude 参考指纹；gpt-6.1-sol 冒充 gpt-6-astra 未能区分；")
-        print("          跨协议（Responses vs Chat Completions）会偏移，部分模型另带 @openai 变体。")
+        print("\n引擎 B：{} ({}) —— 整数指纹库，含 6.2 / 6.3 / Claude".format(DUBIAS, UPSTREAM_LICENSE))
+        for name in DUBIAS_REFS:
+            print("  {}".format(name))
+        print("\n自动选型：gpt-6.3-astra / 6.2-sol / 6.2-astra / Claude → dubias；")
+        print("          6.1-terra / 6.1-sol / 6-astra / 6-luna / 5.3-codex → relaycheck。")
+        print("边界：relaycheck 无 6.2/6.3 和 Claude 参考；gpt-6.1-sol 冒充 gpt-6-astra 未能区分；")
+        print("      跨协议有偏移。两套都只做库内排名/统计证据，库外模型不能证真。")
+        return 0
+
+    if args.cmd == "bank":
+        try:
+            for name in dubias_bank_models():
+                print(name)
+        except Exception as exc:
+            print("错误：{}".format(exc), file=sys.stderr)
+            return 3
         return 0
 
     if args.cmd == "tiers":
@@ -308,6 +403,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("4) 参考指纹在 {}/refs/；新增模型请用可信官方端点生成：".format(UPSTREAM))
         print("   RELAY_KEY=<官方key> npx -y relaycheck fingerprint https://api.openai.com/v1 --model <model> --out refs/<model>.json")
         print("5) 本模块可设 RELAYCHECK_BIN 指向本地 dist/cli.js，避免每次 npx 解析。")
+        print("\n6.2/6.3/Claude 需 Dubias 参考库：pip install lmfpd（Python 3.10+，首次自动缓存约 7.5 MB 参考数据）")
+        print("   python fingerprint_check.py bank   # 列出 Dubias 参考库全部模型")
         return 0
 
     try:
@@ -322,6 +419,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not base_url:
                 print("错误：请用 --base-url 或 --tier 指定待测端点", file=sys.stderr)
                 return 2
+            engine = engine_for(args.model) if args.engine == "auto" else args.engine
+            print("[引擎] {}（模型 {}）".format(engine, args.model))
+            if engine == "dubias":
+                res = detect_dubias(
+                    base_url, args.model, key_env=args.key_env,
+                    api=args.api or ("responses" if "gpt" in args.model.lower() else "messages"),
+                    effort=args.effort, count=args.count, parallel=args.parallel, timeout=args.timeout,
+                )
+                if res["error"]:
+                    print("错误：{}".format(res["error"]), file=sys.stderr)
+                    return 3
+                print(json.dumps(res["prediction"], ensure_ascii=False, indent=2))
+                if args.json_out:
+                    Path(args.json_out).write_text(
+                        json.dumps(res["raw"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                return 0
             res = check_endpoint(
                 base_url, args.model, key_env=args.key_env, api=args.api, probes=args.probes,
                 samples=args.samples, ref=args.ref, lang=args.lang, json_out=args.json_out,
