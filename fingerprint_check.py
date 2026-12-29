@@ -27,6 +27,8 @@ gpt-6.3-astra 必须用 Dubias 才有现成参考可比。本模块按模型自�
   python fingerprint_check.py refs
   python fingerprint_check.py tiers
   python fingerprint_check.py setup
+  # 默认：Dubias CLI，3 题一轮 + 分词器探针 + effort=low（约 ¥0.05/次），--tier 自动从本地配置读 key
+  python fingerprint_check.py check --tier "lottery/codex专用" --model gpt-6.3-astra
   python fingerprint_check.py check --tier "lottery/codex专用" --model gpt-6.1-terra --lang zh
   python fingerprint_check.py check --base-url https://relay.example.com/v1 --model gpt-6.1-sol --probes identity
   python fingerprint_check.py fingerprint --base-url https://api.openai.com/v1 --model gpt-6.1-terra --out refs/gpt-6.1-terra.json
@@ -237,29 +239,36 @@ def dubias_cli_cmd() -> List[str]:
     return ["npx", "-y", "lmfpd@latest"]
 
 
+API_MAP = {"responses": "responses", "openai": "chatcompletion", "anthropic": "message"}
+
+
 def dubias_cli_check(
     base_url: str,
     model: str,
     *,
     key_env: str = "RELAY_KEY",
-    effort: str = "",
+    effort: str = "low",
+    count: int = 3,
     repeat: int = 1,
-    tokenizer: bool = False,
+    tokenizer: bool = True,
+    api: str = "responses",
     timeout: float = 120.0,
 ) -> Dict[str, Any]:
-    """调用 Dubias CLI：支持 --tokenizer 分词器探针与 -n 多轮；key 走环境变量 API_KEY。"""
+    """调用 Dubias CLI 做 3 题一轮检测 + 分词器探针；key 走环境变量 API_KEY。"""
     if not os.environ.get(key_env):
         raise EnvironmentError("环境变量 {} 未设置".format(key_env))
     env = os.environ.copy()
     env["API_KEY"] = os.environ[key_env]
     env["FPD_NO_UPDATE_CHECK"] = "1"
-    cmd = dubias_cli_cmd() + ["-b", base_url, "-m", model, "-a", "responses",
-                              "--json", "-n", str(repeat), "--timeout", str(int(timeout))]
+    cmd = dubias_cli_cmd() + ["-b", base_url, "-m", model,
+                              "-a", API_MAP.get(api, api),
+                              "--json", "--count", str(count), "-n", str(repeat),
+                              "--timeout", str(int(timeout))]
     if effort:
         cmd += ["-e", effort]
     if tokenizer:
         cmd += ["--tokenizer"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout * max(4, repeat * 3),
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout * max(6, repeat * (count + 3)),
                           encoding="utf-8", errors="replace", env=env)
     return {
         "cmd": cmd,
@@ -329,6 +338,21 @@ def compare_reports(path_a: str, path_b: str) -> Dict[str, Any]:
 # 项目档位读取（复用 api_sources / channel_controller，不重复造轮子）
 # --------------------------------------------------------------------------- #
 
+def find_tier(name: str) -> Optional[Dict[str, str]]:
+    """按档位名从 private/api_sources.json 取 url/key（仅内存，不打印、不落盘）。"""
+    src = PRIVATE / "api_sources.json"
+    if not src.exists():
+        return None
+    try:
+        doc = json.loads(src.read_text(encoding="utf-8"))
+        for s in (doc.get("sources") or []):
+            if name.lower() in str(s.get("name") or "").lower():
+                return {"name": s.get("name") or "", "url": s.get("url") or "", "key": s.get("key") or ""}
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def load_tiers() -> List[Dict[str, Any]]:
     """从 private/api_sources.json 读取可用档位（只取非敏感展示字段）。"""
     src = PRIVATE / "api_sources.json"
@@ -374,11 +398,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_check = sub.add_parser("check", help="对档位/端点做大模型指纹验货")
     p_check.add_argument("--engine", choices=["auto", "relaycheck", "dubias"], default="auto",
                          help="auto 按模型自动选有参考指纹的引擎（6.3-astra/6.2-sol → dubias）")
-    p_check.add_argument("--effort", default="", help="Dubias 推理强度，如 low（省钱，官方 6.3-astra 采样用 low）")
+    p_check.add_argument("--effort", default="low", help="Dubias 推理强度（默认 low，官方 6.3-astra 采样口径）")
     p_check.add_argument("--count", type=int, default=3, help="Dubias 每轮题数（1~3，默认 3）")
-    p_check.add_argument("--parallel", type=int, default=3, help="Dubias 并发数（默认 3）")
-    p_check.add_argument("--repeat", type=int, default=1, help="Dubias CLI 重复轮数（>1 自动改用 CLI）")
-    p_check.add_argument("--tokenizer", action="store_true", help="Dubias 分词器探针（独立硬证据，自动改用 CLI）")
+    p_check.add_argument("--parallel", type=int, default=3, help="Dubias SDK 并发数（默认 3）")
+    p_check.add_argument("--repeat", type=int, default=1, help="Dubias 重复轮数（默认 1）")
+    p_check.add_argument("--tokenizer", dest="tokenizer", action="store_true", default=True,
+                         help="默认开启分词器探针（与 3 题检测一起跑，约 ¥0.05/次）")
+    p_check.add_argument("--no-tokenizer", dest="tokenizer", action="store_false",
+                         help="关闭分词器探针，只跑数字指纹（约 ¥0.041/次）")
+    p_check.add_argument("--sdk", action="store_true", help="强制用 Python SDK 而非默认终端 CLI")
     p_check.add_argument("--base-url", help="OpenAI 兼容 / Anthropic 端点 base_url")
     p_check.add_argument("--tier", help="按项目档位名取 base_url（匹配 api_sources.json 的 name）")
     p_check.add_argument("--model", required=True, help="声称的模型名，如 gpt-6.1-terra")
@@ -450,30 +478,48 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("5) 本模块可设 RELAYCHECK_BIN 指向本地 dist/cli.js，避免每次 npx 解析。")
         print("\n6.2/6.3/Claude 需 Dubias 参考库：pip install lmfpd（Python 3.10+，首次自动缓存约 7.5 MB 参考数据）")
         print("   python fingerprint_check.py bank   # 列出 Dubias 参考库全部模型")
+        print("\n终端默认口径（Dubias 引擎）：3 题一轮 + 分词器探针 + effort=low，走官方 CLI；")
+        print("   python fingerprint_check.py check --tier \"lottery/codex专用\" --model gpt-6.3-astra")
+        print("   --no-tokenizer 可省掉探针；--repeat 2 多轮；--sdk 切回 Python SDK；")
+        print("   --tier 时若未设 RELAY_KEY，自动从 private/api_sources.json 读入内存，不进命令行。")
         return 0
 
     try:
         if args.cmd == "check":
             base_url = args.base_url
             if args.tier:
-                match = [t for t in load_tiers() if args.tier.lower() in (t["name"] or "").lower()]
-                if not match:
+                hit = find_tier(args.tier) or {}
+                base_url = hit.get("url")
+                if not base_url:
+                    match = [t for t in load_tiers() if args.tier.lower() in (t["name"] or "").lower()]
+                    base_url = match[0]["url"] if match else None
+                if not base_url:
                     print("错误：找不到档位 '{}'".format(args.tier), file=sys.stderr)
                     return 2
-                base_url = match[0]["url"]
+                # 仅当用户未显式提供环境变量时，从本地私有配置读入内存；不打印、不写盘、不进命令行
+                key_from_cfg = False
+                if hit.get("key") and not os.environ.get(args.key_env):
+                    os.environ[args.key_env] = hit["key"]
+                    key_from_cfg = True
+                print("[档位] {}{}".format(
+                    hit.get("name") or args.tier,
+                    "（key 已从本地配置读入内存）" if key_from_cfg else ""))
             if not base_url:
                 print("错误：请用 --base-url 或 --tier 指定待测端点", file=sys.stderr)
                 return 2
             engine = engine_for(args.model) if args.engine == "auto" else args.engine
             print("[引擎] {}（模型 {}）".format(engine, args.model))
             if engine == "dubias":
-                if args.tokenizer or args.repeat > 1:
+                if not args.sdk:
                     res = dubias_cli_check(
                         base_url, args.model, key_env=args.key_env, effort=args.effort,
-                        repeat=args.repeat, tokenizer=args.tokenizer, timeout=args.timeout,
+                        count=args.count, repeat=args.repeat, tokenizer=args.tokenizer,
+                        api=args.api or "responses", timeout=args.timeout,
                     )
-                    if res["stderr"]:
-                        print(res["stderr"], file=sys.stderr)
+                    noise = [l for l in res["stderr"].splitlines()
+                             if l.strip() and not l.strip().startswith("npm notice")]
+                    if noise:
+                        print("\n".join(noise), file=sys.stderr)
                     try:
                         doc = json.loads(res["stdout"])
                         for i, rd in enumerate(doc.get("rounds") or []):
