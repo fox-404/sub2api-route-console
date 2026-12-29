@@ -53,6 +53,7 @@ import model_cost_check as mcc
 import api_sources as apis
 import desktop_clients as dc
 import benchlm as blm
+import fingerprint_check as fp
 
 MODELS = paths.models_path()
 CFG = paths.cfg_path("route_config.json")
@@ -236,6 +237,7 @@ class App:
         self._render_sources()
         self._render_api_sources()
         self._refresh_dc_options()  # 桌面端切换：载入源/模型并生成默认配置
+        self._refresh_fp_options()  # 指纹检验：载入中转源与模型候选
         self._autofit_all()  # 按内容自适应各表格列宽
         self._load_log_file()  # 载入历史日志到显示区
         self.root.after(200, self._draw_chart)  # 等 Canvas 有尺寸再画
@@ -761,6 +763,87 @@ class App:
         self.dc_status_var = tk.StringVar(value="")
         ttk.Label(op9, textvariable=self.dc_status_var, foreground="#8e44ad").pack(side="left", padx=10)
 
+        # ===== Tab 10：大模型指纹检验（开源 Dubias / relaycheck，默认 3 题 + 分词器探针）
+        tab10 = ttk.Frame(nb)
+        nb.add(tab10, text="指纹检验")
+        tab10.columnconfigure(0, weight=1)
+        tab10.rowconfigure(2, weight=1)
+        ttk.Label(tab10, text="开源大模型指纹验货（Dubias / relaycheck）：选中转源 + 声称模型 → 默认 3 题 + 分词器探针（约 ¥0.05/次）。仅点『开始检验』才发请求，Key 从本地私有配置读内存、不进命令行、不写报告。",
+                  foreground="#1a5490").grid(row=0, column=0, sticky="w", padx=6, pady=(6, 2))
+
+        sel10 = ttk.LabelFrame(tab10, text="检验对象 / 参数", padding=6)
+        sel10.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 4))
+        sel10.columnconfigure(1, weight=1)
+        self.fp_source_var = tk.StringVar()
+        self.fp_model_var = tk.StringVar(value="gpt-6.3-astra")
+        self.fp_engine_var = tk.StringVar(value="引擎：自动")
+        self.fp_effort_var = tk.StringVar(value="low")
+        self.fp_repeat_var = tk.StringVar(value="1")
+        self.fp_count_var = tk.StringVar(value="3")
+        self.fp_tokenizer_var = tk.BooleanVar(value=True)
+        self.fp_status_var = tk.StringVar(value="")
+
+        ttk.Label(sel10, text="中转源(Key):").grid(row=0, column=0, sticky="w")
+        self.fp_source_combo = ttk.Combobox(sel10, textvariable=self.fp_source_var, state="readonly")
+        self.fp_source_combo.grid(row=0, column=1, sticky="ew", padx=(2, 8))
+        ttk.Button(sel10, text="↻ 刷新源", command=self._refresh_fp_options).grid(row=0, column=2, padx=(2, 2))
+        ttk.Label(sel10, textvariable=self.fp_engine_var, foreground="#8e44ad",
+                  width=34).grid(row=0, column=3, sticky="w")
+
+        ttk.Label(sel10, text="声称模型:").grid(row=1, column=0, sticky="w")
+        self.fp_model_combo = ttk.Combobox(sel10, textvariable=self.fp_model_var, width=26)
+        self.fp_model_combo.grid(row=1, column=1, sticky="w", padx=(2, 8))
+        self.fp_model_combo.bind("<<ComboboxSelected>>", lambda e: self._fp_on_model_change())
+        ttk.Label(sel10, text="effort:").grid(row=1, column=2, sticky="e")
+        ttk.Entry(sel10, textvariable=self.fp_effort_var, width=8).grid(row=1, column=3, sticky="w", padx=(2, 4))
+        ttk.Label(sel10, text="轮数:").grid(row=2, column=0, sticky="w")
+        ttk.Spinbox(sel10, from_=1, to=10, width=5, textvariable=self.fp_repeat_var).grid(row=2, column=1, sticky="w", padx=(2, 8))
+        ttk.Label(sel10, text="题数:").grid(row=2, column=2, sticky="e")
+        ttk.Spinbox(sel10, from_=1, to=3, width=5, textvariable=self.fp_count_var).grid(row=2, column=3, sticky="w", padx=(2, 4))
+        ttk.Checkbutton(sel10, text="分词器探针（独立硬证据，排除跨厂商冒充）",
+                        variable=self.fp_tokenizer_var).grid(row=3, column=0, columnspan=3, sticky="w", pady=(2, 0))
+
+        op10 = ttk.Frame(sel10)
+        op10.grid(row=3, column=3, sticky="e")
+        self.fp_run_btn = ttk.Button(op10, text="▶ 开始检验", command=self._fp_run)
+        self.fp_run_btn.pack(side="left", padx=2)
+        ttk.Button(op10, text="📋 复制结果", command=self._fp_copy_result).pack(side="left", padx=2)
+        ttk.Button(op10, text="📖 口径说明", command=self._fp_explain).pack(side="left", padx=2)
+        ttk.Label(sel10, textvariable=self.fp_status_var, foreground="#1a7a37").grid(
+            row=4, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
+        res10 = ttk.Frame(tab10)
+        res10.grid(row=2, column=0, sticky="nsew", padx=6, pady=(0, 6))
+        res10.columnconfigure(0, weight=1)
+        res10.rowconfigure(0, weight=1)
+        res10.rowconfigure(1, weight=1)
+
+        f10a = ttk.LabelFrame(res10, text="各轮判定（Dubias 闭集排名 / relaycheck 统计结论）", padding=6)
+        f10a.grid(row=0, column=0, sticky="nsew", pady=(0, 4))
+        f10a.columnconfigure(0, weight=1); f10a.rowconfigure(0, weight=1)
+        fcols = ("round", "engine", "prediction", "probability", "top3", "tokenizer")
+        self.fp_tv = ttk.Treeview(f10a, columns=fcols, show="headings", height=8)
+        for c, t, w in zip(fcols, ("轮次", "引擎", "判定模型", "闭集置信度", "Top3 排名", "分词器"),
+                           (56, 90, 170, 96, 300, 190)):
+            self.fp_tv.heading(c, text=t)
+            self.fp_tv.column(c, width=w, anchor="w")
+        self.fp_tv.tag_configure("ok", foreground="#1e8449")
+        self.fp_tv.tag_configure("warn", foreground="#b9770e")
+        self.fp_tv.tag_configure("err", foreground="#c0392b")
+        f10sb = ttk.Scrollbar(f10a, orient="vertical", command=self.fp_tv.yview)
+        self.fp_tv.configure(yscrollcommand=f10sb.set)
+        self.fp_tv.grid(row=0, column=0, sticky="nsew")
+        f10sb.grid(row=0, column=1, sticky="ns")
+
+        f10b = ttk.LabelFrame(res10, text="详细结果 / 分词器探针结论", padding=6)
+        f10b.grid(row=1, column=0, sticky="nsew")
+        f10b.columnconfigure(0, weight=1); f10b.rowconfigure(0, weight=1)
+        self.fp_detail_text = tk.Text(f10b, height=10, wrap="word", font=("Consolas", 10))
+        self.fp_detail_text.grid(row=0, column=0, sticky="nsew")
+        f10dsb = ttk.Scrollbar(f10b, orient="vertical", command=self.fp_detail_text.yview)
+        f10dsb.grid(row=0, column=1, sticky="ns")
+        self.fp_detail_text.configure(yscrollcommand=f10dsb.set)
+
     # ------------------------------------------------------------ 日志/队列
     def log(self, msg, level="INFO"):
         text = write_log(msg, level)
@@ -798,7 +881,7 @@ class App:
 
     def _autofit_all(self):
         for name in ("rate_tv", "ch", "price_tv", "tv", "pv", "rec_tv",
-                     "uc_tv", "src_tv", "api_src_tv"):
+                     "uc_tv", "src_tv", "api_src_tv", "fp_tv"):
             self._autofit_tree(getattr(self, name, None))
 
     def _pump(self):
@@ -829,6 +912,9 @@ class App:
                     self.logtxt.see("end")
                 elif kind == "status":
                     self.status_var.set(payload)
+                elif kind == "bg_done":
+                    cb, payload = payload
+                    cb(payload)
         except queue.Empty:
             pass
         self.root.after(150, self._pump)
@@ -1643,6 +1729,260 @@ class App:
         r = apis.probe_source(src)
         r["name"] = src.get("name") or ""
         return r
+
+    # ------------------------------------------------------------ 大模型指纹检验
+    FP_MODEL_CHOICES = (
+        "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra",
+        "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra",
+        "gpt-5.6-luna", "claude-opus-5.6",
+    )
+
+    def _refresh_fp_options(self):
+        """刷新指纹检验的中转源下拉与模型候选。"""
+        doc = apis.load_sources()
+        self._fp_sources = list(doc.get("sources") or [])
+        labels = ["{}｜{}｜×{}｜{}".format(
+            s.get("name") or "-",
+            apis.guess_platform(s),
+            s.get("rate") if s.get("rate") is not None else "-",
+            apis.mask_key(s.get("key"))) for s in self._fp_sources]
+        self.fp_source_combo["values"] = labels
+        if labels:
+            pick = 0
+            for i, s in enumerate(self._fp_sources):
+                if "codex" in str(s.get("name") or "").lower():
+                    pick = i
+                    break
+            else:
+                for i, s in enumerate(self._fp_sources):
+                    if s.get("name") == doc.get("default"):
+                        pick = i
+                        break
+            self.fp_source_combo.current(pick)
+        self.fp_model_combo["values"] = list(self.FP_MODEL_CHOICES)
+        if not self.fp_model_var.get().strip():
+            self.fp_model_var.set(self.FP_MODEL_CHOICES[0])
+        self._fp_on_model_change()
+        self.fp_status_var.set("源 {} 个 · 模型候选 {} 个 · 未发起请求".format(
+            len(labels), len(self.FP_MODEL_CHOICES)))
+
+    def _fp_on_model_change(self):
+        model = self.fp_model_var.get().strip()
+        engine = fp.engine_for(model) if model else "dubias"
+        self.fp_engine_var.set("引擎：{}".format(engine))
+
+    def _fp_current_source(self):
+        idx = self.fp_source_combo.current()
+        if idx is None or idx < 0 or idx >= len(getattr(self, "_fp_sources", [])):
+            return None
+        return self._fp_sources[idx]
+
+    @staticmethod
+    def _fp_parse_json(text):
+        """宽松解析 CLI 的 JSON 输出。"""
+        s = (text or "").strip()
+        try:
+            return json.loads(s)
+        except ValueError:
+            a, b = s.find("{"), s.rfind("}")
+            if a >= 0 and b > a:
+                return json.loads(s[a:b + 1])
+            raise
+
+    def _fp_run(self):
+        """后台跑一次指纹检验，结果写入本页表格与详细区（不弹窗）。"""
+        src = self._fp_current_source()
+        model = self.fp_model_var.get().strip()
+        if not src or not src.get("key"):
+            self.feedback("指纹检验：请先在『中转站源』导入或选择一把 Key", "warn")
+            return
+        if not model:
+            self.feedback("指纹检验：请填写声称的模型 ID", "warn")
+            return
+        engine = fp.engine_for(model)
+        effort = self.fp_effort_var.get().strip()
+        try:
+            repeat = max(1, min(10, int(self.fp_repeat_var.get() or 1)))
+            count = max(1, min(3, int(self.fp_count_var.get() or 3)))
+        except ValueError:
+            self.feedback("指纹检验：轮数/题数必须是整数", "warn")
+            return
+        tokenizer = bool(self.fp_tokenizer_var.get())
+        src_name = src.get("name") or "-"
+
+        self.fp_run_btn.configure(state="disabled")
+        self.fp_status_var.set("检验中：{} / {}（引擎 {}）…".format(src_name, model, engine))
+        self.feedback("指纹检验已启动：{} / {}（{}，{} 轮 × {} 题{}）".format(
+            src_name, model, engine, repeat, count, " + 分词器探针" if tokenizer else ""), "info")
+
+        def work():
+            old = os.environ.get("RELAY_KEY")
+            os.environ["RELAY_KEY"] = src["key"]
+            try:
+                return self._fp_execute(src, model, engine, effort, repeat, count, tokenizer)
+            except Exception as exc:
+                return {"ok": False, "engine": engine, "rows": [], "tokenizer": {},
+                        "detail": {"stderr": "{}: {}".format(type(exc).__name__, exc),
+                                   "traceback": traceback.format_exc(limit=3)}}
+            finally:
+                if old is None:
+                    os.environ.pop("RELAY_KEY", None)
+                else:
+                    os.environ["RELAY_KEY"] = old
+
+        def done(r):
+            self.fp_run_btn.configure(state="normal")
+            self._fp_render_result(r, src_name, model, effort, repeat, count, tokenizer)
+
+        self._run_bg(work, done, "指纹检验失败")
+
+    def _fp_execute(self, src, model, engine, effort, repeat, count, tokenizer):
+        """后台执行指纹检验本体；不碰任何 Tk 控件。"""
+        if engine == "dubias":
+            res = fp.dubias_cli_check(
+                src.get("url") or "", model, effort=effort,
+                count=count, repeat=repeat, tokenizer=tokenizer, timeout=180,
+            )
+            try:
+                doc = self._fp_parse_json(res["stdout"])
+            except Exception:
+                doc = {}
+            rounds = doc.get("rounds") or []
+            if not rounds and doc.get("analysis"):
+                rounds = [{"analysis": doc["analysis"]}]
+            rows = []
+            for i, rd in enumerate(rounds, 1):
+                a = rd.get("analysis") or {}
+                top3 = "、".join("{} {}".format(r.get("model"), round(r.get("score") or 0, 3))
+                                for r in (a.get("results") or [])[:3])
+                rows.append({
+                    "round": i, "engine": "dubias",
+                    "prediction": a.get("prediction") or "-",
+                    "probability": a.get("probability"),
+                    "top3": top3, "tokenizer": "",
+                })
+            tok = (doc.get("tokenizer") or {}).get("verdict") or {}
+            tv = {
+                "kind": tok.get("kind"),
+                "top": (tok.get("top") or {}).get("id"),
+                "status": (tok.get("claim") or {}).get("status"),
+                "confidence": tok.get("confidence"),
+                "exact": tok.get("exact"),
+                "baseline_drift": (doc.get("tokenizer") or {}).get("baseline_drift"),
+            }
+            out = fp.PRIVATE / "fp_gui_latest.json"
+            if doc:
+                out.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            return {
+                "ok": bool(doc), "engine": engine, "rows": rows, "tokenizer": tv,
+                "detail": {
+                    "returncode": res["returncode"], "stderr": res["stderr"],
+                    "stdout": res["stdout"] if not doc else "", "report": str(out),
+                },
+            }
+        out = fp.PRIVATE / "fp_gui_relaycheck.json"
+        res = fp.check_endpoint(src.get("url") or "", model, lang="zh",
+                                json_out=str(out), timeout=600)
+        doc = {}
+        if out.exists():
+            try:
+                doc = json.loads(out.read_text(encoding="utf-8"))
+            except ValueError:
+                pass
+        v = fp._extract_verdict(doc)
+        rows = [{
+            "round": 1, "engine": "relaycheck",
+            "prediction": v.get("verdict") or "-",
+            "probability": v.get("p_value"),
+            "top3": json.dumps(v.get("groups") or {}, ensure_ascii=False),
+            "tokenizer": "-",
+        }]
+        return {
+            "ok": bool(doc), "engine": engine, "rows": rows, "tokenizer": {},
+            "detail": {
+                "returncode": res.get("returncode"), "stderr": res.get("stderr"),
+                "stdout": res.get("stdout", "")[:1200], "report": str(out),
+            },
+        }
+
+    def _fp_render_result(self, r, src_name, model, effort, repeat, count, tokenizer):
+        self.fp_tv.delete(*self.fp_tv.get_children())
+        t = r.get("tokenizer") or {}
+        tok_txt = "top={} ({})".format(t.get("top"), t.get("status")) if t.get("top") else "-"
+        for row in r.get("rows") or []:
+            prob = row.get("probability")
+            p_txt = "{:.4g}".format(float(prob)) if isinstance(prob, (int, float)) else (
+                str(prob) if prob else "-")
+            self.fp_tv.insert("", "end", values=(
+                row.get("round"), row.get("engine"), row.get("prediction"), p_txt,
+                row.get("top3") or "-", tok_txt if row.get("round") == 1 else ""),
+                tags=("ok" if str(row.get("prediction")) == model else "warn",))
+        self._autofit_tree(self.fp_tv)
+
+        d = r.get("detail") or {}
+        lines = [
+            "[档位] {}　[声称模型] {}　[引擎] {}".format(src_name, model, r.get("engine")),
+            "[参数] effort={} · {} 轮 × {} 题 · 分词器探针={}".format(
+                effort or "(默认)", repeat, count, "开" if tokenizer else "关"),
+        ]
+        if r.get("engine") == "dubias":
+            if t:
+                lines.append("[分词器] kind={} top={} status={} confidence={} exact={} baseline_drift={}".format(
+                    t.get("kind"), t.get("top"), t.get("status"), t.get("confidence"),
+                    t.get("exact"), t.get("baseline_drift")))
+            lines.append("[口径] Dubias 为闭集排名：只排参考库内模型，置信度不能单独证明真身；"
+                         "建议结合多轮分布与分词器探针判断，或对照能力硬差异。")
+        else:
+            lines.append("[口径] relaycheck 给统计 p 值 + 协议/计费/上下文分组状态。")
+        if d.get("stderr"):
+            lines.append("[stderr] " + d["stderr"][:600])
+        if d.get("traceback"):
+            lines.append("[traceback] " + d["traceback"][:600])
+        if d.get("stdout"):
+            lines.append("[stdout] " + d["stdout"][:600])
+        if d.get("report"):
+            lines.append("[报告] " + d["report"])
+        self.fp_detail_text.delete("1.0", "end")
+        self.fp_detail_text.insert("end", "\n".join(lines) + "\n")
+        self.fp_status_var.set("完成：{} 轮判定 · 详见下表（约 ¥0.05/轮）".format(len(r.get("rows") or [])))
+        self.feedback("指纹检验完成：{} / {} → {} 轮判定".format(
+            src_name, model, len(r.get("rows") or [])), "ok" if r.get("ok") else "warn")
+
+    def _fp_copy_result(self):
+        txt = self.fp_detail_text.get("1.0", "end").strip()
+        rows = []
+        for kid in self.fp_tv.get_children():
+            rows.append(" | ".join(str(x) for x in (self.fp_tv.item(kid, "values") or ())))
+        if rows:
+            txt = txt + "\n\n" + "\n".join(rows)
+        if not txt:
+            self.feedback("指纹检验：暂无结果可复制", "warn")
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(txt)
+            self.feedback("已复制指纹检验结果到剪贴板", "ok")
+        except Exception as exc:
+            self.feedback("复制失败：{}".format(exc), "err")
+
+    def _fp_explain(self):
+        text = (
+            "开源引擎（不自己实现探针算法）：\n"
+            "1) Dubias (Ikaleio/dubias, MIT, lmfpd 0.4.0)：36 道固定整数题 + 分词器探针，"
+            "参考库含 gpt-6.3-astra / 6.2-sol / 6.2-astra / 6.1-terra / gpt-5.6-luna / claude-opus-5.6；"
+            "默认 effort=low 与官方 6.3-astra 采样口径一致。\n"
+            "2) relaycheck (YanYunCY/relaycheck, MIT, v0.2.2)：统计探针 + 置换卡方，"
+            "查协议保真、计费注入、长上下文截断；参考库为 gpt-6.1 系及更早。\n"
+            "自动选型：6.2 / 6.3 / Claude → Dubias；6.1 系 → relaycheck。\n\n"
+            "分词器探针：同厂商不同型号共用 o200k_base，只能排除跨厂商冒充（如拿 GLM/DeepSeek 冒充 GPT），"
+            "无法区分 6.3-astra 与 5.6-luna。需确认同厂商降智时看多轮指纹分布或能力硬差异。\n\n"
+            "成本：3 题一轮约 ¥0.041，带分词器探针约 ¥0.05；分词器探针单请求约 ¥0.0004。\n"
+            "安全：Key 只从本地 private/api_sources.json 读入内存环境变量，不进命令行、不写报告。\n"
+            "边界：指纹是统计证据，不是铁证；库外模型会被闭集硬排到某个名字上。\n"
+        )
+        self.fp_detail_text.delete("1.0", "end")
+        self.fp_detail_text.insert("end", text)
+        self.fp_status_var.set("口径说明已显示在下框；点击『开始检验』才会发请求")
 
     # ------------------------------------------------------------ 桌面端切换
     def _refresh_dc_options(self):
@@ -2886,10 +3226,11 @@ class App:
 
     # ------------------------------------------------------------ 后台线程
     def _run_bg(self, fn, done, err_prefix):
+        """后台线程只做计算；回调统一经 msgq 交给主线程 _pump 执行，避免跨线程碰 Tk。"""
         def worker():
             try:
                 result = fn()
-                self.root.after(0, lambda: done(result))
+                self.msgq.put(("bg_done", (done, result)))
             except Exception as exc:
                 msg = "{}：{}".format(err_prefix, exc)
                 write_log(msg)

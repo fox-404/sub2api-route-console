@@ -15,7 +15,7 @@
 - **模型推荐**：按能力榜（BenchLM 实时榜、AA 智能指数、ECI、Ramp SWE-bench、WebDev/Design 美学榜等）推荐性能/性价比/综合三档，数据源可在「数据源设置」页勾选启用、调优先级；新模型未上榜时沿用上一代分数并按代差加成（默认每代 +5%，可在该页 0~30% 调整）
 - **能力价格图**：横轴价格、纵轴所选榜内位次，各平台帕累托前沿
 - **日志**：分级日志（INFO/OK/WARN/ERROR/TEST/PUSH），按日轮转，支持筛选/搜索/导出
-- **大模型指纹检验**（独立模块）：封装开源 [relaycheck](https://github.com/YanYunCY/relaycheck) 与 [Dubias](https://github.com/Ikaleio/dubias)（均 MIT），按模型自动选型；6.2/6.3/Claude 走 Dubias 官方 CLI，默认 3 题一轮 + 分词器探针 + `effort=low`（约 ¥0.05/次），`--tier` 自动从本地私有配置读 key；6.1 系走 relaycheck 统计探针，并支持离线报告对比
+- **大模型指纹检验**（界面「指纹检验」页 + 独立模块）：封装开源 [relaycheck](https://github.com/YanYunCY/relaycheck) 与 [Dubias](https://github.com/Ikaleio/dubias)（均 MIT），按模型自动选型；6.2/6.3/Claude 走 Dubias 官方 CLI，默认 3 题一轮 + 分词器探针 + `effort=low`（约 ¥0.05/次），界面选源即可检验，`--tier` 自动从本地私有配置读 key；6.1 系走 relaycheck 统计探针，并支持离线报告对比
 
 ## 快速开始
 
