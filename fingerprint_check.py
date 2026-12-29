@@ -1,29 +1,35 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""独立模块：TLS/HTTP2 指纹对比检验。
+"""独立模块：大模型指纹检验 / 对比（基于开源项目 relaycheck）。
 
 开源依据
 --------
-上游项目：https://github.com/North-web-dev/fpcheck  (MIT, v0.2.0)
-基线来源：https://github.com/North-web-dev/fpcheck/blob/main/internal/profiles/profiles.json
-参考标准：FoxIO JA4+ (https://github.com/FoxIO-LLC/ja4, JA4 = BSD-3-Clause)
+上游项目：https://github.com/YanYunCY/relaycheck  (MIT, v0.2.2)
+方法文档：https://github.com/YanYunCY/relaycheck/blob/main/docs/METHOD.zh-CN.md
+参考指纹：https://github.com/YanYunCY/relaycheck/tree/main/refs
+相关研究：DFA (arXiv 2610.37086)、API-TAIL (arXiv 2610.36801)、
+          影子 API 审计 (arXiv 2603.01919)
 
-fpcheck 自身是 Go 程序，需要自托管并终止 TLS 才能从原始 ClientHello 读取
-JA3/JA4/JA4H 与 Akamai HTTP/2 指纹；本模块不重复造测量轮子，而是：
-  1) 内置并缓存 fpcheck 的浏览器基线 profile（--sync 可更新）；
-  2) 实现与 fpcheck diff 一致的「分段感知」对比引擎（JA4 a/b/c + Akamai H2）；
-  3) 若本机已部署 fpcheck 二进制或本地服务，可直接调用其 report/diff；
-  4) 也可用现成的观测 JSON（fpcheck /api/all、tls.peet.ws/api/all、
-     tls.browserleaks.com/json 等）离线对比，不主动发起任何外部请求。
+本模块不自己实现探针或统计算法，只做三件事：
+  1) 封装调用开源 relaycheck，对指定中转档位验货（模型身份 / 协议 / 计费 / 上下文）；
+  2) 管理参考指纹：列出内置参考、用可信官方端点生成新参考；
+  3) 离线对比两份 relaycheck --json 报告，看两个档位或前后两次是否同源。
+
+关键纪律
+--------
+- API key 只从环境变量（默认 RELAY_KEY）读取，不进命令行、不写指纹文件、不落盘。
+- 模块本身绝不主动发起任何外部请求；只有用户显式执行 check / fingerprint 时才调用上游 CLI。
+- 指纹检验是统计证据，不是铁证；库外模型无法证真，只做事伪与相似度对比。
 
 用法示例
 --------
-  python fingerprint_check.py targets
-  python fingerprint_check.py diff --json obs.json --target chrome131
-  python fingerprint_check.py all   --json obs.json
-  python fingerprint_check.py diff --url https://127.0.0.1:8443/api/all --target chrome142
-  python fingerprint_check.py diff --fpcheck-bin ./fpcheck --url https://127.0.0.1:8443/api/all --target chrome131
-  python fingerprint_check.py sync
+  python fingerprint_check.py refs
+  python fingerprint_check.py tiers
+  python fingerprint_check.py setup
+  python fingerprint_check.py check --tier "lottery/codex专用" --model gpt-6.1-terra --lang zh
+  python fingerprint_check.py check --base-url https://relay.example.com/v1 --model gpt-6.1-sol --probes identity
+  python fingerprint_check.py fingerprint --base-url https://api.openai.com/v1 --model gpt-6.1-terra --out refs/gpt-6.1-terra.json
+  python fingerprint_check.py compare private/fp_a.json private/fp_b.json
 """
 
 from __future__ import annotations
@@ -31,266 +37,206 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
+import shlex
 import subprocess
 import sys
-import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 HERE = Path(__file__).resolve().parent
-CACHE_PATH = HERE / "private" / "fp_profiles.json"
-UPSTREAM_PROFILES_URL = (
-    "https://raw.githubusercontent.com/North-web-dev/fpcheck/main/internal/profiles/profiles.json"
-)
-UPSTREAM_REPO = "https://github.com/North-web-dev/fpcheck"
+PRIVATE = HERE / "private"
+UPSTREAM = "https://github.com/YanYunCY/relaycheck"
 UPSTREAM_LICENSE = "MIT"
 
-# fpcheck v0.2.0 internal/profiles/profiles.json 的离线副本
-BUILTIN_PROFILES: Dict[str, Any] = {
-    "version": 1,
-    "source": UPSTREAM_PROFILES_URL,
-    "license": UPSTREAM_LICENSE,
-    "note": (
-        "JA4 a 段与 Akamai HTTP/2 串稳定；b/c 段随浏览器版本漂移，"
-        "标注 approximate 的条目仅作参考，建议用 fpcheck report 对目标浏览器实测后钉死。"
-    ),
-    "profiles": [
-        {
-            "name": "chrome131",
-            "description": "Chrome 120-131 desktop (Windows/macOS/Linux)",
-            "accuracy": "verified: ja4 a+b stable across Chrome 120-131; c matches ~Chrome 124-131",
-            "ja4": "t13d1516h2_8daaf6152771_b0da82dd1658",
-            "akamai_h2": "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p",
-        },
-        {
-            "name": "chrome142",
-            "description": "Chrome 133+ desktop (after the post-131 signature-algorithm change)",
-            "accuracy": "approximate: ja4 a+b stable as Chrome, c changed after 131 - capture locally to pin c",
-            "ja4": "t13d1516h2_8daaf6152771",
-            "akamai_h2": "1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p",
-        },
-        {
-            "name": "firefox",
-            "description": "Firefox desktop (recent)",
-            "accuracy": "approximate: ja4 a-segment verified (t13d1715h2); hashes vary by version",
-            "ja4": "t13d1715h2",
-            "akamai_h2": "1:65536;4:131072;5:16384|12517377|3:0:0:201,5:0:0:101,7:0:0:1,9:0:7:1,11:0:3:1,13:0:0:241|m,p,a,s",
-        },
-        {
-            "name": "safari",
-            "description": "Safari 17 desktop (macOS)",
-            "accuracy": "approximate: verify locally",
-            "ja4": "t13d1913h2",
-            "akamai_h2": "4:4194304;3:100|10485760|0|m,s,a,p",
-        },
-    ],
+# relaycheck refs/ 内置参考指纹（2026-10-31 校准，探针集 v2）
+BUILTIN_REFS: Dict[str, Dict[str, Any]] = {
+    "gpt-6-luna": {"api": "responses / chat", "note": "官方基线；另含 @openai 协议变体"},
+    "gpt-6.1-sol": {"api": "responses / chat", "note": "官方基线；另含 @openai 协议变体"},
+    "gpt-6.1-terra": {"api": "responses / chat", "note": "官方基线；另含 @openai 协议变体"},
+    "gpt-6-astra": {"api": "responses", "note": "官方基线；与 gpt-6.1-sol 分布接近，单靠采样探针对该对不敏感"},
+    "gpt-5.3-codex": {"api": "responses", "note": "官方基线"},
 }
 
-COMPARE_FIELDS = ("ja4", "akamai_h2", "ja4h")
-JA4_PARTS = ("ja4_a", "ja4_b", "ja4_c")
+EXIT_CODES = {
+    0: "一致（行为与参考指纹相符，无协议/计费/上下文异常）",
+    1: "不一致（统计上不像声称的模型，或存在协议/计费异常）",
+    2: "存疑 / 无法判定（缺参考指纹或信号不足）",
+    3: "运行错误（网络 / 参数 / 环境问题）",
+}
+
+PROBE_GROUPS = ("identity", "protocol", "billing", "context")
 
 
 # --------------------------------------------------------------------------- #
-# 基线读取 / 同步
+# 上游 CLI 定位
 # --------------------------------------------------------------------------- #
 
-def load_profiles(path: Optional[Path] = None) -> List[Dict[str, Any]]:
-    """优先读本地缓存，其次用内置副本。"""
-    p = Path(path) if path else CACHE_PATH
-    try:
-        if p.exists():
-            doc = json.loads(p.read_text(encoding="utf-8"))
-            profiles = doc.get("profiles") if isinstance(doc, dict) else doc
-            if isinstance(profiles, list) and profiles:
-                return profiles
-    except (OSError, ValueError):
-        pass
-    return list(BUILTIN_PROFILES["profiles"])
+def relaycheck_cmd() -> List[str]:
+    """返回调用上游 relaycheck 的命令前缀，支持本地构建或 npx 拉取。"""
+    custom = os.environ.get("RELAYCHECK_BIN")
+    if custom:
+        parts = shlex.split(custom)
+        if parts:
+            return parts
+    local_cli = HERE / "relaycheck" / "dist" / "cli.js"
+    if local_cli.exists():
+        return ["node", str(local_cli)]
+    return ["npx", "-y", "relaycheck"]
 
 
-def get_profile(name: str, profiles: Optional[Iterable[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
-    for prof in (profiles if profiles is not None else load_profiles()):
-        if str(prof.get("name", "")).lower() == name.lower():
-            return prof
-    return None
-
-
-def sync_profiles(out: Optional[Path] = None, timeout: float = 12.0) -> Tuple[Path, str]:
-    """手动从上游仓库拉取最新浏览器基线；失败则保留现有缓存。"""
-    dest = Path(out) if out else CACHE_PATH
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        req = urllib.request.Request(UPSTREAM_PROFILES_URL, headers={"User-Agent": "sub2api-fingerprint-check"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-        doc = json.loads(raw)
-        if not isinstance(doc, dict) or not isinstance(doc.get("profiles"), list):
-            raise ValueError("上游返回的 profiles 格式不合法")
-        doc["source"] = UPSTREAM_PROFILES_URL
-        doc["license"] = UPSTREAM_LICENSE
-        dest.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        return dest, "已同步 {} 个基线 profile（来源：{}）".format(len(doc["profiles"]), UPSTREAM_PROFILES_URL)
-    except Exception as exc:
-        return dest, "同步失败（{}），继续使用内置/现有基线：{}".format(type(exc).__name__, exc)
-
-
-# --------------------------------------------------------------------------- #
-# 观测指纹归一化
-# --------------------------------------------------------------------------- #
-
-def _pick(d: Dict[str, Any], *keys: str) -> Optional[str]:
-    for k in keys:
-        v = d.get(k)
-        if isinstance(v, str) and v.strip():
-            return v.strip()
-    return None
-
-
-def normalize_observation(raw: Dict[str, Any]) -> Dict[str, Any]:
-    """把 fpcheck /api/all、tls.peet.ws、browserleaks 三种格式统一成同一结构。"""
-    if not isinstance(raw, dict):
-        raise ValueError("观测指纹必须是 JSON 对象")
-    tls = raw.get("tls") if isinstance(raw.get("tls"), dict) else {}
-    h2 = raw.get("http2") if isinstance(raw.get("http2"), dict) else {}
-    req = raw.get("request") if isinstance(raw.get("request"), dict) else {}
-
-    ja4 = _pick(raw, "ja4") or _pick(tls, "ja4")
-    if not ja4:
-        # browserleaks 返回 ja4_r / ja4_o；ja4_r = JA4 raw，ja4_o = 去掉 GREASE 的 JA4
-        ja4 = _pick(raw, "ja4_r", "ja4_o")
-
-    akamai = (
-        _pick(raw, "akamai_h2", "akamai", "akamai_fingerprint")
-        or _pick(h2, "akamai_fingerprint", "akamai_h2")
+def _run(cmd: List[str], timeout: float = 900.0) -> Dict[str, Any]:
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        encoding="utf-8",
+        errors="replace",
     )
-    ja4h = _pick(raw, "ja4h") or _pick(req, "ja4h")
-    ja3 = _pick(raw, "ja3", "ja3_text") or _pick(tls, "ja3_text", "ja3")
-    ja3_hash = _pick(raw, "ja3_hash") or _pick(tls, "ja3_hash")
-
-    parts = (ja4.split("_") + ["", "", ""])[:3] if ja4 else ["", "", ""]
-    return {
-        "ja4": ja4,
-        "ja4_a": parts[0] or None,
-        "ja4_b": parts[1] or None,
-        "ja4_c": parts[2] or None,
-        "akamai_h2": akamai,
-        "ja4h": ja4h,
-        "ja3": ja3,
-        "ja3_hash": ja3_hash,
-        "user_agent": _pick(raw, "user_agent", "ua"),
-        "header_order": raw.get("header_order") or req.get("header_order"),
-        "tls_version": _pick(raw, "tls_version") or _pick(tls, "version"),
-    }
-
-
-# --------------------------------------------------------------------------- #
-# 分段感知对比（与 fpcheck diff 口径一致）
-# --------------------------------------------------------------------------- #
-
-def diff_against(obs: Dict[str, Any], profile: Dict[str, Any]) -> Dict[str, Any]:
-    """逐字段对比观测值与基线；基线只钉了部分字段时只比这些字段。"""
-    name = str(profile.get("name") or "unnamed")
-    diffs: List[Dict[str, str]] = []
-    checked: List[str] = []
-
-    ref_ja4 = str(profile.get("ja4") or "").strip()
-    ref_parts = ref_ja4.split("_") if ref_ja4 else []
-    for i, part in enumerate(JA4_PARTS):
-        if i < len(ref_parts) and ref_parts[i]:
-            got = obs.get(part)
-            want = ref_parts[i]
-            checked.append(part)
-            if got != want:
-                diffs.append({"field": part, "got": got or "(缺失)", "want": want})
-
-    for field in ("akamai_h2", "ja4h"):
-        want = profile.get(field)
-        if isinstance(want, str) and want.strip():
-            got = obs.get(field)
-            checked.append(field)
-            if got != want.strip():
-                diffs.append({"field": field, "got": got or "(缺失)", "want": want.strip()})
-
-    return {
-        "target": name,
-        "description": profile.get("description") or "",
-        "accuracy": profile.get("accuracy") or "",
-        "checked": checked,
-        "diffs": diffs,
-        "ok": not diffs,
-        "score": (len(checked) - len(diffs)) / len(checked) if checked else 0.0,
-        "observed": obs,
-    }
-
-
-def compare_all(obs: Dict[str, Any], profiles: Optional[Iterable[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
-    results = [diff_against(obs, p) for p in (profiles if profiles is not None else load_profiles())]
-    results.sort(key=lambda r: (-r["score"], len(r["diffs"]), r["target"]))
-    return results
-
-
-def format_diff(result: Dict[str, Any], show_reference: bool = True) -> str:
-    lines = ["diff vs {} ({})".format(result["target"], result["description"])]
-    if show_reference and result.get("accuracy"):
-        lines.append("  accuracy: {}".format(result["accuracy"]))
-    if not result["checked"]:
-        lines.append("  (基线无可用比对字段)")
-    if not result["diffs"]:
-        lines.append("  MATCH：{} 全部一致".format(", ".join(result["checked"])))
-    else:
-        for d in result["diffs"]:
-            lines.append("  {:<12} got {}  want {}".format(d["field"], d["got"], d["want"]))
-        lines.append("  RESULT：{} 项不符 / 共 {} 项".format(len(result["diffs"]), len(result["checked"])))
-    obs = result["observed"]
-    aux = []
-    if obs.get("ja3_hash"):
-        aux.append("ja3_hash={}（浏览器每次连接可能变化，仅参考）".format(obs["ja3_hash"]))
-    if obs.get("user_agent"):
-        aux.append("ua={}".format(obs["user_agent"][:90]))
-    if aux:
-        lines.append("  " + " | ".join(aux))
-    return "\n".join(lines)
-
-
-# --------------------------------------------------------------------------- #
-# 可选：调用已部署的 fpcheck（本地服务 / 二进制）
-# --------------------------------------------------------------------------- #
-
-def fetch_fpcheck(url: str, timeout: float = 10.0) -> Dict[str, Any]:
-    """从用户显式指定的 fpcheck 服务读取观测指纹（默认指向本机 127.0.0.1）。"""
-    req = urllib.request.Request(url, headers={"User-Agent": "sub2api-fingerprint-check"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def call_fpcheck_binary(binary: str, target: str, url: str, timeout: float = 15.0) -> Dict[str, Any]:
-    """直接执行 fpcheck diff，返回 stdout / returncode 供调用方展示。"""
-    exe = shutil.which(binary) or binary
-    if not Path(exe).exists():
-        raise FileNotFoundError("未找到 fpcheck 可执行文件：{}".format(binary))
-    cmd = [exe, "diff", "--target", target, "--url", url]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
     return {
         "cmd": cmd,
         "returncode": proc.returncode,
-        "stdout": proc.stdout.strip(),
-        "stderr": proc.stderr.strip(),
-        "ok": proc.returncode == 0,
+        "stdout": (proc.stdout or "").strip(),
+        "stderr": (proc.stderr or "").strip(),
+        "exit_meaning": EXIT_CODES.get(proc.returncode, "未知退出码"),
     }
 
 
-def load_observation_from_arg(json_arg: Optional[str]) -> Optional[Dict[str, Any]]:
-    """--json 支持文件路径、JSON 字符串，或 '-' 表示从 stdin 读。"""
-    if not json_arg:
-        return None
-    if json_arg == "-":
-        raw = sys.stdin.read()
-    elif Path(json_arg).exists():
-        raw = Path(json_arg).read_text(encoding="utf-8")
-    else:
-        raw = json_arg
-    return normalize_observation(json.loads(raw))
+# --------------------------------------------------------------------------- #
+# 核心能力：验货 / 生成参考 / 报告对比
+# --------------------------------------------------------------------------- #
+
+def check_endpoint(
+    base_url: str,
+    model: str,
+    *,
+    key_env: str = "RELAY_KEY",
+    api: Optional[str] = None,
+    probes: str = "all",
+    samples: Optional[int] = None,
+    ref: Optional[str] = None,
+    lang: str = "zh",
+    json_out: Optional[str] = None,
+    html_out: Optional[str] = None,
+    card_out: Optional[str] = None,
+    show_host: bool = False,
+    timeout: float = 900.0,
+) -> Dict[str, Any]:
+    """调用开源 relaycheck 验货；key 只由上游从环境变量读取。"""
+    if not os.environ.get(key_env):
+        raise EnvironmentError(
+            "环境变量 {} 未设置；relaycheck 只从环境变量读 key，不接收命令行明文".format(key_env)
+        )
+    cmd = relaycheck_cmd() + [base_url, "--model", model, "--key-env", key_env, "--lang", lang]
+    if api:
+        cmd += ["--api", api]
+    if probes:
+        cmd += ["--probes", probes]
+    if samples:
+        cmd += ["--samples", str(samples)]
+    if ref:
+        cmd += ["--ref", ref]
+    if json_out:
+        cmd += ["--json", json_out]
+    if html_out:
+        cmd += ["--html", html_out]
+    if card_out:
+        cmd += ["--card", card_out]
+    if show_host:
+        cmd += ["--show-host"]
+    return _run(cmd, timeout=timeout)
+
+
+def make_reference(
+    base_url: str,
+    model: str,
+    out: str,
+    *,
+    key_env: str = "RELAY_KEY",
+    api: Optional[str] = None,
+    timeout: float = 900.0,
+) -> Dict[str, Any]:
+    """用可信官方端点生成参考指纹，供之后核对中转档位。"""
+    if not os.environ.get(key_env):
+        raise EnvironmentError("环境变量 {} 未设置".format(key_env))
+    cmd = relaycheck_cmd() + ["fingerprint", base_url, "--model", model, "--key-env", key_env, "--out", out]
+    if api:
+        cmd += ["--api", api]
+    return _run(cmd, timeout=timeout)
+
+
+def _extract_verdict(doc: Any) -> Dict[str, Any]:
+    """宽松提取 relaycheck --json 报告里的结论、p 值与分组状态。"""
+    if not isinstance(doc, dict):
+        return {"verdict": None, "p_value": None, "groups": {}}
+    verdict = (
+        doc.get("verdict")
+        or doc.get("conclusion")
+        or doc.get("status")
+        or (doc.get("summary") or {}).get("verdict")
+    )
+    pval = doc.get("p_value") or doc.get("pvalue") or doc.get("p")
+    if pval is None and isinstance(doc.get("identity"), dict):
+        pval = doc["identity"].get("p_value") or doc["identity"].get("p")
+    groups: Dict[str, Any] = {}
+    for g in PROBE_GROUPS:
+        node = doc.get(g) or (doc.get("groups") or {}).get(g)
+        if isinstance(node, dict):
+            groups[g] = node.get("status") or node.get("verdict") or node.get("result")
+        elif isinstance(node, str):
+            groups[g] = node
+    return {"verdict": verdict, "p_value": pval, "groups": groups, "raw_keys": sorted(doc.keys())}
+
+
+def compare_reports(path_a: str, path_b: str) -> Dict[str, Any]:
+    """离线对比两份 relaycheck --json 报告（两个档位 / 同一档位前后两次）。"""
+    da = json.loads(Path(path_a).read_text(encoding="utf-8"))
+    db = json.loads(Path(path_b).read_text(encoding="utf-8"))
+    a, b = _extract_verdict(da), _extract_verdict(db)
+    changed = []
+    for g in sorted(set(a["groups"]) | set(b["groups"])):
+        va, vb = a["groups"].get(g), b["groups"].get(g)
+        if va != vb:
+            changed.append({"group": g, "a": va, "b": vb})
+    return {
+        "a": {"path": path_a, **a},
+        "b": {"path": path_b, **b},
+        "verdict_same": a["verdict"] == b["verdict"],
+        "group_changes": changed,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 项目档位读取（复用 api_sources / channel_controller，不重复造轮子）
+# --------------------------------------------------------------------------- #
+
+def load_tiers() -> List[Dict[str, Any]]:
+    """从 private/api_sources.json 读取可用档位（只取非敏感展示字段）。"""
+    src = PRIVATE / "api_sources.json"
+    if not src.exists():
+        return []
+    sys.path.insert(0, str(HERE))
+    try:
+        import api_sources as apis
+        import channel_controller as cc
+
+        cfg = cc.load_json(cc.CFG, {})
+        key_index = getattr(cc, "_key_index", None)
+        out = []
+        for s in (apis.load_sources().get("sources") or []):
+            t = apis.to_tier(s, cfg, key_index)
+            out.append({
+                "name": s.get("name") or "",
+                "tier": cc.tier_display(t),
+                "platform": t.get("platform"),
+                "rate": t.get("rate"),
+                "url": t.get("url") or "",
+                "model_hint": s.get("model") or "",
+            })
+        return out
+    except Exception as exc:
+        print("读取档位失败：{}: {}".format(type(exc).__name__, exc), file=sys.stderr)
+        return []
 
 
 # --------------------------------------------------------------------------- #
@@ -298,76 +244,123 @@ def load_observation_from_arg(json_arg: Optional[str]) -> Optional[Dict[str, Any
 # --------------------------------------------------------------------------- #
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="TLS/HTTP2 指纹对比检验（基于 fpcheck 开源基线）")
+    ap = argparse.ArgumentParser(description="大模型指纹检验 / 对比（基于开源项目 relaycheck）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("targets", help="列出可用基线 profile")
-    sub.add_parser("sync", help="从 fpcheck 上游同步最新基线到 private/fp_profiles.json")
+    sub.add_parser("refs", help="列出上游内置参考指纹及覆盖边界")
+    sub.add_parser("tiers", help="列出本项目可用于检验的档位（不显示 key）")
+    sub.add_parser("setup", help="打印上游安装与参考指纹同步说明")
 
-    p_diff = sub.add_parser("diff", help="与指定浏览器基线对比")
-    p_diff.add_argument("--target", default="chrome131", help="基线名：chrome131/chrome142/firefox/safari")
-    p_diff.add_argument("--json", dest="json_arg", help="观测指纹 JSON 文件路径或 JSON 字符串；'-' 从 stdin 读")
-    p_diff.add_argument("--url", default=os.environ.get("FPCHECK_URL"), help="fpcheck 服务 /api/all 地址（需显式指定）")
-    p_diff.add_argument("--fpcheck-bin", help="已部署的 fpcheck 可执行文件路径（优先于本地对比引擎）")
+    p_check = sub.add_parser("check", help="调用 relaycheck 对档位/端点验货")
+    p_check.add_argument("--base-url", help="OpenAI 兼容 / Anthropic 端点 base_url")
+    p_check.add_argument("--tier", help="按项目档位名取 base_url（匹配 api_sources.json 的 name）")
+    p_check.add_argument("--model", required=True, help="声称的模型名，如 gpt-6.1-terra")
+    p_check.add_argument("--key-env", default="RELAY_KEY", help="key 所在环境变量名（默认 RELAY_KEY）")
+    p_check.add_argument("--api", choices=["auto", "openai", "responses", "anthropic"], help="协议类型")
+    p_check.add_argument("--probes", default="all", help="探针组：all 或 identity,protocol,billing,context")
+    p_check.add_argument("--samples", type=int, help="每个探针采样次数（默认 24）")
+    p_check.add_argument("--ref", help="指定参考指纹文件（默认按模型名自动匹配上游内置）")
+    p_check.add_argument("--lang", default="zh", choices=["zh", "en"])
+    p_check.add_argument("--json", dest="json_out", help="输出机器可读 JSON 报告路径")
+    p_check.add_argument("--html", dest="html_out", help="输出完整 HTML 报告路径")
+    p_check.add_argument("--card", dest="card_out", help="输出 SVG 分享卡路径")
+    p_check.add_argument("--show-host", action="store_true", help="SVG 分享卡显示中转主机名")
+    p_check.add_argument("--timeout", type=float, default=900.0)
 
-    p_all = sub.add_parser("all", help="对全部基线逐一对比并按匹配度排序")
-    p_all.add_argument("--json", dest="json_arg")
-    p_all.add_argument("--url", default=os.environ.get("FPCHECK_URL"))
+    p_fp = sub.add_parser("fingerprint", help="从可信官方端点生成参考指纹")
+    p_fp.add_argument("--base-url", required=True)
+    p_fp.add_argument("--model", required=True)
+    p_fp.add_argument("--out", required=True, help="输出 refs/<model>.json")
+    p_fp.add_argument("--key-env", default="RELAY_KEY")
+    p_fp.add_argument("--api", choices=["openai", "responses", "anthropic"])
 
-    p_obs = sub.add_parser("report", help="只归一化并打印观测指纹")
-    p_obs.add_argument("--json", dest="json_arg")
-    p_obs.add_argument("--url", default=os.environ.get("FPCHECK_URL"))
+    p_cmp = sub.add_parser("compare", help="离线对比两份 relaycheck --json 报告")
+    p_cmp.add_argument("report_a")
+    p_cmp.add_argument("report_b")
+    p_cmp.add_argument("--json", dest="json_out", help="把对比结果写为 JSON")
 
     args = ap.parse_args(argv)
 
-    if args.cmd == "targets":
-        print("上游项目: {} ({})".format(UPSTREAM_REPO, UPSTREAM_LICENSE))
-        for p in load_profiles():
-            print("  {:<12} {:<62} ja4={}".format(
-                p.get("name"), p.get("description") or "", p.get("ja4") or ""))
+    if args.cmd == "refs":
+        print("上游：{} ({})\n".format(UPSTREAM, UPSTREAM_LICENSE))
+        print("内置参考指纹（统计探针集 v2）：")
+        for name, info in BUILTIN_REFS.items():
+            print("  {:<16} {:<20} {}".format(name, info["api"], info["note"]))
+        print("\n已知边界：暂无 Claude 参考指纹；gpt-6.1-sol 冒充 gpt-6-astra 未能区分；")
+        print("          跨协议（Responses vs Chat Completions）会偏移，部分模型另带 @openai 变体。")
         return 0
 
-    if args.cmd == "sync":
-        path, msg = sync_profiles()
-        print(msg)
-        print("缓存位置: {}".format(path))
+    if args.cmd == "tiers":
+        tiers = load_tiers()
+        print("项目可用档位（共 {} 个，key 已隐藏）：".format(len(tiers)))
+        for t in tiers:
+            print("  {:<22} {:<58} {}".format(t["name"] or "(无名)", t["tier"], t["url"]))
+        return 0
+
+    if args.cmd == "setup":
+        try:
+            node_ver = subprocess.check_output(["node", "--version"], text=True, timeout=5).strip()
+        except Exception:
+            node_ver = "未检测到 node"
+        print("1) 确认 Node >= 20（当前：{}）".format(node_ver))
+        print("2) 直接运行（首次自动拉取）：npx -y relaycheck --help")
+        print("3) 或固定版本：npm install -g relaycheck")
+        print("4) 参考指纹在 {}/refs/；新增模型请用可信官方端点生成：".format(UPSTREAM))
+        print("   RELAY_KEY=<官方key> npx -y relaycheck fingerprint https://api.openai.com/v1 --model <model> --out refs/<model>.json")
+        print("5) 本模块可设 RELAYCHECK_BIN 指向本地 dist/cli.js，避免每次 npx 解析。")
         return 0
 
     try:
-        if args.cmd == "diff" and args.fpcheck_bin:
-            url = args.url or "https://127.0.0.1:8443/api/all"
-            out = call_fpcheck_binary(args.fpcheck_bin, args.target, url)
-            print(out["stdout"] or out["stderr"])
-            return 0 if out["ok"] else 1
+        if args.cmd == "check":
+            base_url = args.base_url
+            if args.tier:
+                match = [t for t in load_tiers() if args.tier.lower() in (t["name"] or "").lower()]
+                if not match:
+                    print("错误：找不到档位 '{}'".format(args.tier), file=sys.stderr)
+                    return 2
+                base_url = match[0]["url"]
+            if not base_url:
+                print("错误：请用 --base-url 或 --tier 指定待测端点", file=sys.stderr)
+                return 2
+            res = check_endpoint(
+                base_url, args.model, key_env=args.key_env, api=args.api, probes=args.probes,
+                samples=args.samples, ref=args.ref, lang=args.lang, json_out=args.json_out,
+                html_out=args.html_out, card_out=args.card_out, show_host=args.show_host,
+                timeout=args.timeout,
+            )
+            if res["stdout"]:
+                print(res["stdout"])
+            if res["stderr"]:
+                print(res["stderr"], file=sys.stderr)
+            print("[退出码 {}] {}".format(res["returncode"], res["exit_meaning"]))
+            return res["returncode"]
 
-        obs = load_observation_from_arg(args.json_arg)
-        if obs is None and args.url:
-            obs = normalize_observation(fetch_fpcheck(args.url))
-        if obs is None:
-            print("错误：请用 --json 提供观测指纹，或用 --url 指向已部署的 fpcheck 服务", file=sys.stderr)
-            return 2
+        if args.cmd == "fingerprint":
+            res = make_reference(args.base_url, args.model, args.out, key_env=args.key_env, api=args.api)
+            if res["stdout"]:
+                print(res["stdout"])
+            if res["stderr"]:
+                print(res["stderr"], file=sys.stderr)
+            return res["returncode"]
 
-        if args.cmd == "report":
-            print(json.dumps(obs, ensure_ascii=False, indent=2))
+        if args.cmd == "compare":
+            out = compare_reports(args.report_a, args.report_b)
+            print("A: {}  verdict={}  p={}".format(args.report_a, out["a"]["verdict"], out["a"]["p_value"]))
+            print("B: {}  verdict={}  p={}".format(args.report_b, out["b"]["verdict"], out["b"]["p_value"]))
+            print("结论一致：{}".format("是" if out["verdict_same"] else "否"))
+            if out["group_changes"]:
+                print("分组差异：")
+                for c in out["group_changes"]:
+                    print("  {:<10} A={}  B={}".format(c["group"], c["a"], c["b"]))
+            else:
+                print("分组状态无差异")
+            if args.json_out:
+                Path(args.json_out).write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             return 0
-
-        if args.cmd == "all":
-            for r in compare_all(obs):
-                print(format_diff(r))
-                print()
-            return 0
-
-        prof = get_profile(args.target)
-        if not prof:
-            print("错误：未知基线 '{}'，可选：{}".format(
-                args.target, ", ".join(p.get("name", "") for p in load_profiles())), file=sys.stderr)
-            return 2
-        result = diff_against(obs, prof)
-        print(format_diff(result))
-        return 0 if result["ok"] else 1
     except Exception as exc:
         print("错误：{}: {}".format(type(exc).__name__, exc), file=sys.stderr)
-        return 2
+        return 3
+    return 0
 
 
 if __name__ == "__main__":
