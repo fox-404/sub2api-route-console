@@ -229,6 +229,47 @@ def detect_dubias(
     }
 
 
+def dubias_cli_cmd() -> List[str]:
+    """返回调用 Dubias 官方 Node CLI 的命令前缀（支持本地 lmfpd 覆盖）。"""
+    custom = os.environ.get("LMFPD_BIN")
+    if custom:
+        return shlex.split(custom)
+    return ["npx", "-y", "lmfpd@latest"]
+
+
+def dubias_cli_check(
+    base_url: str,
+    model: str,
+    *,
+    key_env: str = "RELAY_KEY",
+    effort: str = "",
+    repeat: int = 1,
+    tokenizer: bool = False,
+    timeout: float = 120.0,
+) -> Dict[str, Any]:
+    """调用 Dubias CLI：支持 --tokenizer 分词器探针与 -n 多轮；key 走环境变量 API_KEY。"""
+    if not os.environ.get(key_env):
+        raise EnvironmentError("环境变量 {} 未设置".format(key_env))
+    env = os.environ.copy()
+    env["API_KEY"] = os.environ[key_env]
+    env["FPD_NO_UPDATE_CHECK"] = "1"
+    cmd = dubias_cli_cmd() + ["-b", base_url, "-m", model, "-a", "responses",
+                              "--json", "-n", str(repeat), "--timeout", str(int(timeout))]
+    if effort:
+        cmd += ["-e", effort]
+    if tokenizer:
+        cmd += ["--tokenizer"]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout * max(4, repeat * 3),
+                          encoding="utf-8", errors="replace", env=env)
+    return {
+        "cmd": cmd,
+        "returncode": proc.returncode,
+        "stdout": (proc.stdout or "").strip(),
+        "stderr": (proc.stderr or "").strip(),
+        "exit_meaning": "0=产出排名（不代表一致）；详见分析字段",
+    }
+
+
 def dubias_bank_models() -> List[str]:
     """列出 Dubias 参考库中的全部模型名（需已安装 lmfpd 并首次下载参考数据）。"""
     try:
@@ -236,9 +277,11 @@ def dubias_bank_models() -> List[str]:
     except ImportError as exc:
         raise RuntimeError("缺少 lmfpd；执行 pip install lmfpd") from exc
     detector = lmfpd.load()
-    bank = getattr(detector, "bank", None) or {}
-    models = bank.get("models") if isinstance(bank, dict) else None
-    return sorted(models.keys()) if isinstance(models, dict) else list(DUBIAS_REFS)
+    scorer = getattr(detector, "_scorer", None)
+    rows = getattr(scorer, "models", None)
+    if isinstance(rows, (list, tuple)) and rows:
+        return sorted(str(r[0]) for r in rows if isinstance(r, (list, tuple)) and r)
+    return list(DUBIAS_REFS)
 
 
 def _extract_verdict(doc: Any) -> Dict[str, Any]:
@@ -332,8 +375,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_check.add_argument("--engine", choices=["auto", "relaycheck", "dubias"], default="auto",
                          help="auto 按模型自动选有参考指纹的引擎（6.3-astra/6.2-sol → dubias）")
     p_check.add_argument("--effort", default="", help="Dubias 推理强度，如 low（省钱，官方 6.3-astra 采样用 low）")
-    p_check.add_argument("--count", type=int, default=3, help="Dubias 采样轮数（默认 3）")
+    p_check.add_argument("--count", type=int, default=3, help="Dubias 每轮题数（1~3，默认 3）")
     p_check.add_argument("--parallel", type=int, default=3, help="Dubias 并发数（默认 3）")
+    p_check.add_argument("--repeat", type=int, default=1, help="Dubias CLI 重复轮数（>1 自动改用 CLI）")
+    p_check.add_argument("--tokenizer", action="store_true", help="Dubias 分词器探针（独立硬证据，自动改用 CLI）")
     p_check.add_argument("--base-url", help="OpenAI 兼容 / Anthropic 端点 base_url")
     p_check.add_argument("--tier", help="按项目档位名取 base_url（匹配 api_sources.json 的 name）")
     p_check.add_argument("--model", required=True, help="声称的模型名，如 gpt-6.1-terra")
@@ -422,6 +467,31 @@ def main(argv: Optional[List[str]] = None) -> int:
             engine = engine_for(args.model) if args.engine == "auto" else args.engine
             print("[引擎] {}（模型 {}）".format(engine, args.model))
             if engine == "dubias":
+                if args.tokenizer or args.repeat > 1:
+                    res = dubias_cli_check(
+                        base_url, args.model, key_env=args.key_env, effort=args.effort,
+                        repeat=args.repeat, tokenizer=args.tokenizer, timeout=args.timeout,
+                    )
+                    if res["stderr"]:
+                        print(res["stderr"], file=sys.stderr)
+                    try:
+                        doc = json.loads(res["stdout"])
+                        for i, rd in enumerate(doc.get("rounds") or []):
+                            a = rd.get("analysis") or {}
+                            print("[轮次 {}] prediction={} probability={} top3={}".format(
+                                i + 1, a.get("prediction"), a.get("probability"),
+                                [(r.get("model"), round(r.get("score") or 0, 3))
+                                 for r in (a.get("results") or [])[:3]]))
+                        tv = (doc.get("tokenizer") or {}).get("verdict") or {}
+                        if tv:
+                            print("[分词器] kind={} top={} status={} confidence={}".format(
+                                tv.get("kind"), (tv.get("top") or {}).get("id"),
+                                (tv.get("claim") or {}).get("status"), tv.get("confidence")))
+                    except Exception:
+                        print(res["stdout"])
+                    if args.json_out:
+                        Path(args.json_out).write_text(res["stdout"] + "\n", encoding="utf-8")
+                    return 0 if res["returncode"] == 0 else 3
                 res = detect_dubias(
                     base_url, args.model, key_env=args.key_env,
                     api=args.api or ("responses" if "gpt" in args.model.lower() else "messages"),
