@@ -15,6 +15,7 @@
 - **模型推荐**：按能力榜（BenchLM 实时榜、AA 智能指数、ECI、Ramp SWE-bench、WebDev/Design 美学榜等）推荐性能/性价比/综合三档，数据源可在「数据源设置」页勾选启用、调优先级；新模型未上榜时沿用上一代分数并按代差加成（默认每代 +5%，可在该页 0~30% 调整）
 - **能力价格图**：横轴价格、纵轴所选榜内位次，各平台帕累托前沿
 - **日志**：分级日志（INFO/OK/WARN/ERROR/TEST/PUSH），按日轮转，支持筛选/搜索/导出
+- **TLS/HTTP2 指纹对比**（独立模块）：基于开源 [fpcheck](https://github.com/North-web-dev/fpcheck)（MIT）的浏览器基线，做 JA4 分段 / Akamai HTTP/2 逐项 diff，可直接对比观测 JSON 或已部署的 fpcheck 服务
 
 ## 快速开始
 
@@ -44,6 +45,7 @@ python channel_controller.py
 | `usage_cost.py` | 实际计费单价统计 |
 | `model_cost_check.py` | 单价核对 |
 | `verify_route_usage.py` | 路由校验 |
+| `fingerprint_check.py` | TLS/HTTP2 指纹对比（fpcheck 基线 + 分段 diff） |
 | `paths.py` | 配置路径解析（private/ 优先） |
 
 ## 隐私
