@@ -41,6 +41,7 @@ import argparse
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -94,6 +95,59 @@ PROBE_GROUPS = ("identity", "protocol", "billing", "context")
 # 上游 CLI 定位
 # --------------------------------------------------------------------------- #
 
+def _node_bin_dirs() -> List[Path]:
+    """列出本机可能的 Node/npx 安装目录（WorkBuddy 自带、系统安装、scoop、fnm）。"""
+    home = Path.home()
+    dirs: List[Path] = []
+    wb = home / ".workbuddy" / "binaries" / "node" / "versions"
+    if wb.is_dir():
+        dirs.extend(sorted(wb.glob("*"), key=lambda p: p.name, reverse=True))
+    for raw in (
+        os.environ.get("ProgramFiles"),
+        os.environ.get("ProgramFiles(x86)"),
+        r"C:\Program Files\nodejs",
+        r"C:\Program Files (x86)\nodejs",
+    ):
+        if raw:
+            dirs.append(Path(raw) / "nodejs" if not str(raw).lower().endswith("nodejs") else Path(raw))
+    dirs += [
+        home / "AppData" / "Local" / "Programs" / "nodejs",
+        home / "AppData" / "Roaming" / "npm",
+        home / "scoop" / "shims",
+        home / "scoop" / "apps" / "nodejs-lts" / "current",
+    ]
+    fnm = home / "AppData" / "Roaming" / "fnm" / "node-versions"
+    if fnm.is_dir():
+        dirs.extend(sorted((fnm.glob("*/installation")), reverse=True))
+    return [d for d in dirs if d.is_dir()]
+
+
+def _find_node_tool(name: str) -> str:
+    """pythonw / GUI 的 PATH 常不含 Node，按绝对路径兜底定位 node / npx。"""
+    found = shutil.which(name)
+    if found:
+        return found
+    exts = (".cmd", ".exe", "") if os.name == "nt" else ("",)
+    for d in _node_bin_dirs():
+        for ext in exts:
+            p = d / (name + ext)
+            if p.is_file():
+                return str(p)
+    return name
+
+
+def _node_env() -> Dict[str, str]:
+    """把 Node 目录补进子进程 PATH，保证 npx 内部能调起 node。"""
+    env = os.environ.copy()
+    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    for d in _node_bin_dirs():
+        s = str(d)
+        if s not in parts:
+            parts.append(s)
+    env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
 def relaycheck_cmd() -> List[str]:
     """返回调用上游 relaycheck 的命令前缀，支持本地构建或 npx 拉取。"""
     custom = os.environ.get("RELAYCHECK_BIN")
@@ -103,8 +157,8 @@ def relaycheck_cmd() -> List[str]:
             return parts
     local_cli = HERE / "relaycheck" / "dist" / "cli.js"
     if local_cli.exists():
-        return ["node", str(local_cli)]
-    return ["npx", "-y", "relaycheck"]
+        return [_find_node_tool("node"), str(local_cli)]
+    return [_find_node_tool("npx"), "-y", "relaycheck"]
 
 
 def _run(cmd: List[str], timeout: float = 900.0) -> Dict[str, Any]:
@@ -115,6 +169,7 @@ def _run(cmd: List[str], timeout: float = 900.0) -> Dict[str, Any]:
         timeout=timeout,
         encoding="utf-8",
         errors="replace",
+        env=_node_env(),
     )
     return {
         "cmd": cmd,
@@ -236,7 +291,7 @@ def dubias_cli_cmd() -> List[str]:
     custom = os.environ.get("LMFPD_BIN")
     if custom:
         return shlex.split(custom)
-    return ["npx", "-y", "lmfpd@latest"]
+    return [_find_node_tool("npx"), "-y", "lmfpd@latest"]
 
 
 API_MAP = {"responses": "responses", "openai": "chatcompletion", "anthropic": "message"}
@@ -257,7 +312,7 @@ def dubias_cli_check(
     """调用 Dubias CLI 做 3 题一轮检测 + 分词器探针；key 走环境变量 API_KEY。"""
     if not os.environ.get(key_env):
         raise EnvironmentError("环境变量 {} 未设置".format(key_env))
-    env = os.environ.copy()
+    env = _node_env()
     env["API_KEY"] = os.environ[key_env]
     env["FPD_NO_UPDATE_CHECK"] = "1"
     cmd = dubias_cli_cmd() + ["-b", base_url, "-m", model,
