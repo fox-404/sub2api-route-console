@@ -1,0 +1,13 @@
+# Model Route Console 依赖
+# Python 3.10+（Tkinter 随标准库，无需单独安装）
+
+# 核心：渠道检测、价格抓取、实测、路由推送
+requests>=2.28
+
+# 可选：大模型指纹检验的 Python SDK 路径（fingerprint_check.py --sdk / bank）
+# 默认界面「指纹检验」与终端 check 走上游 Node CLI（npx -y lmfpd@latest / relaycheck），
+# 不依赖本包；如需 Python SDK 路径请取消注释（首次自动缓存约 7.5 MB 参考库）：
+# lmfpd>=0.4.0
+
+# 指纹检验另需 Node.js >= 20（npx 自动拉取上游 CLI，无需全局 npm install）：
+#   node --version

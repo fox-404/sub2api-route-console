@@ -17,14 +17,26 @@
 - **日志**：分级日志（INFO/OK/WARN/ERROR/TEST/PUSH），按日轮转，支持筛选/搜索/导出
 - **大模型指纹检验**（界面「指纹检验」页 + 独立模块）：封装开源 [relaycheck](https://github.com/YanYunCY/relaycheck) 与 [Dubias](https://github.com/Ikaleio/dubias)（均 MIT），按模型自动选型；6.2/6.3/Claude 走 Dubias 官方 CLI，默认 3 题一轮 + 分词器探针 + `effort=low`（约 ¥0.05/次），界面选源即可检验，`--tier` 自动从本地私有配置读 key；6.1 系走 relaycheck 统计探针，并支持离线报告对比
 
+## 依赖与环境
+
+- **Python 3.10+**：GUI 用标准库 Tkinter，核心只需 `requests`
+  ```bash
+  pip install -r requirements.txt
+  ```
+- **Node.js >= 20**（仅「指纹检验」页需要）：上游两套开源 CLI 由 `npx` 首次自动拉取，无需全局安装：
+  - Dubias：`npx -y lmfpd@latest`（6.2 / 6.3 / Claude）
+  - relaycheck：`npx -y relaycheck`（6.1 系）
+  - `fingerprint_check.py` 会自动探测系统 Node、WorkBuddy 自带 Node、scoop / fnm 的绝对路径，并注入子进程 PATH，因此从无控制台启动器（pythonw）运行也能找到 `npx`。
+- **可选 Python SDK**：`pip install lmfpd` 后可使用 `fingerprint_check.py --sdk` 与 `bank` 子命令；默认界面与终端命令不需要安装它。
+
 ## 快速开始
 
 ```bash
-pip install requests
+pip install -r requirements.txt
 python channel_controller.py
 ```
 
-或用 `run_controller.bat` / `启动控制器.vbs` 无控制台启动。
+或用 `run_controller.bat` / `启动控制器.vbs` 无控制台启动（会优先使用本机 Anaconda，找不到时回退到 PATH 中的 `pythonw.exe`）。
 
 首次运行需要配置：
 
@@ -36,7 +48,7 @@ python channel_controller.py
 
 | 文件 | 用途 |
 |---|---|
-| `channel_controller.py` | GUI 控制器主程序（7 个标签页） |
+| `channel_controller.py` | GUI 控制器主程序（10 个标签页，含「指纹检验」） |
 | `channel_check.py` | 渠道检测模块 |
 | `route_router.py` | 路由写入模块（备份 + 原子写） |
 | `model_price.py` | 模型广场价格抓取 |
